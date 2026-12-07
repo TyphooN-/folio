@@ -4,18 +4,22 @@
 
 #include <QDataStream>
 #include <QDBusConnection>
+#include <QFileSystemWatcher>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QSaveFile>
 #include <QSemaphore>
-#include <QSignalBlocker>
 #include <QTemporaryFile>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtEndian>
+#include <atomic>
 #include <cerrno>
+#include <cstdarg>
+#include <fcntl.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
+#include <memory>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -24,6 +28,37 @@
 #undef signals
 #include <gio/gio.h>
 #define signals Q_SIGNALS
+
+namespace {
+struct DelayedPreferencesOpen {
+    QByteArray path;
+    std::atomic<bool> entered{false}, returned{false};
+    QSemaphore release;
+};
+std::shared_ptr<DelayedPreferencesOpen> delayedPreferencesOpen;
+}
+
+extern "C" int __real_open(const char *path, int flags, ...);
+extern "C" int __wrap_open(const char *path, int flags, ...)
+{
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        const auto mode = va_arg(args, mode_t);
+        va_end(args);
+        return __real_open(path, flags, mode);
+    }
+    const int fd = __real_open(path, flags);
+    if (fd >= 0 && flags == (O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)) {
+        const auto delay = std::atomic_load(&delayedPreferencesOpen);
+        if (delay && delay->path == path && !delay->entered.exchange(true)) {
+            // Hold the original inode even if another save replaces the file.
+            delay->release.tryAcquire(1, 5000);
+            delay->returned = true;
+        }
+    }
+    return fd;
+}
 
 struct SortPathProbe {
     QString path;
@@ -182,9 +217,13 @@ printf '%s\n' '{"items":[{"id":"one","name":"One"},{"id":"two","name":"Two"}]}'
 
     void applyOptions(const QJsonObject &values)
     {
-        QSignalSpy changed(&Privacy::instance(), &Privacy::changed);
         writeOptions(values);
-        QTRY_VERIFY(!changed.isEmpty());
+        // Fixture setup and teardown need the values just written, not the
+        // next changed() signal (which can come from an older refresh).
+        auto &privacy = Privacy::instance();
+        privacy.refreshOptions();
+        QTRY_VERIFY(!privacy.m_refreshingOptions);
+        QVERIFY(privacy.m_optionsAvailable);
     }
 
     static QQuickItem *settingsDialog(QQuickWindow *window)
@@ -586,6 +625,70 @@ private slots:
         QCOMPARE(contents(target), saved);
     }
 
+    void slowPreferenceRefreshKeepsEventLoopResponsive_data()
+    {
+        QTest::addColumn<bool>("periodic");
+        QTest::newRow("timer") << true;
+        QTest::newRow("file-watch") << false;
+    }
+
+    void slowPreferenceRefreshKeepsEventLoopResponsive()
+    {
+        QFETCH(bool, periodic);
+        QTemporaryDir profile;
+        QVERIFY(profile.isValid());
+        const QString config = profile.filePath("config"), prefs = config + "/folio/privacy.json";
+        QVERIFY(QDir().mkpath(config + "/folio"));
+        const QByteArray original = R"({"showRecents":true,"rememberPluginItems":true})";
+        write(prefs, original);
+        const auto roots = privacyRoots(config, profile.filePath("state"));
+        bool restoredOldValue = false;
+        Privacy privacy(nullptr);
+        QVERIFY(privacy.showRecents() && privacy.rememberPluginItems());
+        privacy.m_optionsRetry.stop();
+
+        // Drain startup's watch registration before replacing the inode.
+        auto *watcher = privacy.m_watcher;
+        bool watchingPreferences = false;
+        QVERIFY(QMetaObject::invokeMethod(watcher, [&] { watchingPreferences = watcher->files().contains(prefs); },
+                                          Qt::BlockingQueuedConnection));
+        QVERIFY(watchingPreferences);
+
+        const auto delay = std::make_shared<DelayedPreferencesOpen>();
+        delay->path = QFile::encodeName(prefs);
+        std::atomic_store(&delayedPreferencesOpen, delay);
+        const auto unblock = qScopeGuard([&] {
+            std::atomic_store(&delayedPreferencesOpen, std::shared_ptr<DelayedPreferencesOpen>{});
+            delay->release.release();
+        });
+        if (periodic) {
+            privacy.m_optionsRetry.start(1);
+        } else {
+            QSaveFile peer(prefs);
+            QVERIFY(peer.open(QIODevice::WriteOnly));
+            QCOMPARE(peer.write(original), original.size());
+            QVERIFY(peer.commit());
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(delay->entered.load(), 2000);
+        bool eventServedDuringRead = false;
+        QTimer::singleShot(0, &privacy, [delay, &eventServedDuringRead] { eventServedDuringRead = !delay->returned.load(); });
+        QTRY_VERIFY2_WITH_TIMEOUT(eventServedDuringRead,
+                                 "The UI must process events while the preferences open is stalled", 1000);
+
+        // The stalled poll holds the old value. It must not undo a save made
+        // while local I/O is available, even briefly, when it finally returns.
+        QSignalSpy refused(&privacy, &Privacy::failed);
+        privacy.setShowRecents(false);
+        QVERIFY(refused.isEmpty() && !privacy.showRecents());
+        QVERIFY(!delay->returned.load());
+        connect(&privacy, &Privacy::changed, &privacy, [&] { restoredOldValue |= privacy.showRecents(); });
+        write(prefs, R"({"showRecents":false,"rememberPluginItems":false})");
+        delay->release.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!privacy.rememberPluginItems(), 3500);
+        QVERIFY(delay->returned.load());
+        QVERIFY(!restoredOldValue && !privacy.showRecents());
+    }
+
     void preferencesRefreshWithoutWatchDelivery_data()
     {
         QTest::addColumn<bool>("detachMount");
@@ -616,12 +719,19 @@ private slots:
         Privacy privacy(nullptr);
         QVERIFY(privacy.showRecents() && privacy.loadPlugins() && privacy.pluginPolicyAtLaunch().load
                 && privacy.m_wantReuseThumbnails && privacy.m_wantSaveThumbnails && privacy.rememberFolderSorts());
-        QVERIFY(privacy.m_watcher.files().contains(prefs));
-        const QSignalSpy fileNotices(&privacy.m_watcher, &QFileSystemWatcher::fileChanged);
-        const QSignalSpy directoryNotices(&privacy.m_watcher, &QFileSystemWatcher::directoryChanged);
-        QSignalBlocker blockNotifications(privacy.m_watcher);
+        auto *watcher = privacy.m_watcher;
+        bool watchingPreferences = false;
+        QVERIFY(QMetaObject::invokeMethod(watcher, [&] {
+            watchingPreferences = watcher->files().contains(prefs);
+            if (!detachMount)
+                watcher->blockSignals(true);
+        }, Qt::BlockingQueuedConnection));
+        QVERIFY(watchingPreferences);
+        int watchNotices = 0;
+        QObject observer;
+        connect(watcher, &QFileSystemWatcher::fileChanged, &observer, [&] { ++watchNotices; });
+        connect(watcher, &QFileSystemWatcher::directoryChanged, &observer, [&] { ++watchNotices; });
         if (detachMount) {
-            blockNotifications.unblock();
             write(control + "/detach", "ready");
             QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(prefs), 1500);
         } else {
@@ -631,7 +741,7 @@ private slots:
         QCOMPARE(contents(backing + "/folio/privacy.json"), saved);
         QTRY_VERIFY2_WITH_TIMEOUT(optionalWorkOff(privacy),
                                  "An offline preferences view must be noticed without a file watch signal", 3500);
-        QVERIFY(fileNotices.isEmpty() && directoryNotices.isEmpty());
+        QCOMPARE(watchNotices, 0);
         // The outage does not unload or reconfigure already-running plugins.
         QVERIFY(privacy.pluginPolicyAtLaunch().load);
 
@@ -1798,7 +1908,7 @@ private slots:
         const QString file = home.filePath("file.txt");
         write(file, "file");
         const auto original = options();
-        const auto restore = qScopeGuard([&] { writeOptions(original); });
+        const auto restore = qScopeGuard([&] { applyOptions(original); });
         QVERIFY(QDir(slotConfig->path()).mkpath("omarchy"));
         const QString config = slotConfig->filePath("omarchy/shell.toml");
         write(config, "[font]\nbase-size = 24\n");
@@ -1917,7 +2027,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto saved = options();
-        const auto restore = qScopeGuard([&] { writeOptions(saved); });
+        const auto restore = qScopeGuard([&] { applyOptions(saved); });
         const QString old = dir.filePath("old.png"), fresh = dir.filePath("new.png");
         const QString cache = dir.filePath("cache/thumbnails");
         Thumbnails previews(cache, {dir.filePath("no-thumbnailers")});
@@ -2240,7 +2350,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto original = options();
-        const auto restore = qScopeGuard([&] { writeOptions(original); });
+        const auto restore = qScopeGuard([&] { applyOptions(original); });
         const QString conf = slotConfig->filePath("folio.conf");
         writeDemoPlugin(dir.filePath("plugins"));
         Plugins plugins("en", {dir.filePath("plugins")}, conf);
@@ -2392,7 +2502,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto original = options();
-        const auto restore = qScopeGuard([&] { writeOptions(original); });
+        const auto restore = qScopeGuard([&] { applyOptions(original); });
         const QString conf = slotConfig->filePath("folio.conf"), before = dir.filePath("before"), after = dir.filePath("after");
         const QString file = dir.filePath("file.txt");
         write(file, "file");
@@ -2421,7 +2531,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto original = options();
-        const auto restore = qScopeGuard([&] { writeOptions(original); });
+        const auto restore = qScopeGuard([&] { applyOptions(original); });
         const QString packaged = dir.filePath("packaged"), custom = dir.filePath("custom");
         const QString conf = slotConfig->filePath("folio.conf"), file = dir.filePath("file.txt");
         write(file, "file");
@@ -2457,7 +2567,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto original = options();
-        const auto restore = qScopeGuard([&] { writeOptions(original); });
+        const auto restore = qScopeGuard([&] { applyOptions(original); });
         const QString file = dir.filePath("file.txt");
         write(file, "file");
         writeIntegration(dir.path(), "dropbox", true);

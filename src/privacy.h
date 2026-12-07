@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QFileSystemWatcher>
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
@@ -10,6 +9,7 @@
 #include <functional>
 
 struct _GSettings;
+class QFileSystemWatcher;
 class QJsonObject;
 class QSaveFile;
 
@@ -101,6 +101,7 @@ signals:
 
 private:
     friend class PrivacyTests;
+    struct OptionsRead;
     using CommitOptions = std::function<bool(QSaveFile &)>;
     static bool commitOptions(QSaveFile &file);
     explicit Privacy(QObject *parent);
@@ -110,18 +111,22 @@ private:
     bool saveOptions(const QJsonObject &delta, const CommitOptions &commit);
     bool writeOptions(const QByteArray &bytes, const CommitOptions &commit = commitOptions) const;
     void reportRecentsResult(const QPointer<QWindow> &initiator, const QString &message, bool error);
-    void readOptions(bool periodic = false);
+    void readOptions();
+    void refreshOptions(bool periodic = false);
+    void applyOptions(OptionsRead read, bool periodic);
     void readDesktopPolicy();
     void updatePolicies();
     bool checkFinishing();
 
     const QString m_path, m_profileMarker;
-    QFileSystemWatcher m_watcher;
+    QFileSystemWatcher *const m_watcher;
     QTimer m_ioRetry, m_optionsRetry;
     _GSettings *m_desktop = nullptr;
     bool m_seenOptions = false;
     bool m_optionsAvailable = false;
     QStringList m_probedStores;
+    quint64 m_optionsWriteGeneration = 0;
+    bool m_refreshingOptions = false, m_reloadOptionsAfterRefresh = false;
     bool m_showRecents = true;
     bool m_recordRecents = true;
     bool m_desktopAllowsRecents = true;

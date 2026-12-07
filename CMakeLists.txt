@@ -121,6 +121,8 @@ if(BUILD_TESTING)
   add_dependencies(test_theme_chooser folio)
   folio_add_test(NAME test_i18n SOURCES tests/test_i18n.cpp)
   folio_add_test(NAME test_privacy SOURCES tests/test_privacy.cpp)
+  # Simulate a stalled preferences open without a network filesystem.
+  target_link_options(test_privacy PRIVATE -Wl,--wrap=open)
   # Destructive history actions require a shared settings backend. Exercise
   # dconf on its own bus and config root, not the regular memory backend.
   find_program(FOLIO_DBUS_RUN_SESSION dbus-run-session)

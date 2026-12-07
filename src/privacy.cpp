@@ -8,15 +8,18 @@
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFile>
+#include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
 #include <QLockFile>
+#include <QPromise>
 #include <QQmlEngine>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryFile>
+#include <QThread>
 #include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <atomic>
@@ -29,6 +32,7 @@
 #include <shared_mutex>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 #undef signals
 #include <gio/gio.h>
@@ -230,6 +234,22 @@ struct ProfileStores {
 
 ProfileStores profileStores(const QString &options, const QString &marker) {
     return {directoryAnchors(directoryOf(options)), directoryAnchors(directoryOf(marker))};
+}
+
+void watchProfileStores(QFileSystemWatcher &watcher, const QString &path, const QString &marker, const ProfileStores &stores) {
+    // Do not watch a rejected leaf's target. The named parent is enough to
+    // notice replacement; directory links still use their full route.
+    const auto watchPath = [](const QString &entry) {
+        struct stat info{};
+        return ::lstat(QFile::encodeName(entry).constData(), &info) == 0 && !S_ISREG(info.st_mode)
+                   ? directoryOf(entry) : entry;
+    };
+    QStringList paths{watchPath(path), watchPath(marker)};
+    for (const auto *walk : {&stores.preferences, &stores.marker})
+        for (const auto &anchor : *walk)
+            if (anchor.path != "/")
+                paths << anchor.path;
+    armPathWatch(watcher, paths, true);
 }
 
 bool separateProfileStores(const ProfileStores &stores) {
@@ -461,6 +481,23 @@ private:
 enum class ClearResult { Cleared, RecordingOn, FolioRetained, SharedRetained, BothRetained };
 } // namespace
 
+struct Privacy::OptionsRead {
+    std::optional<QJsonObject> options;
+    ProfileStores stores;
+    bool seenOptions;
+    QStringList probedStores;
+
+    static OptionsRead fromDisk(const QString &path, const QString &marker, bool seenOptions, QStringList probedStores) {
+        auto stores = profileStores(path, marker);
+        auto options = savedOptions(path, marker, stores, seenOptions, probedStores);
+        // Reading existing preferences is not enough to admit optional work.
+        // Until the independent marker exists, stay private and keep trying.
+        if (seenOptions && !recordProfile(path, marker))
+            options.reset();
+        return {std::move(options), std::move(stores), seenOptions, std::move(probedStores)};
+    }
+};
+
 Privacy &Privacy::instance() {
     static auto *const privacy = new Privacy(QCoreApplication::instance());
     return *privacy;
@@ -478,6 +515,7 @@ Privacy::Privacy(QObject *parent)
     : QObject(parent),
       m_path(optionsPath()),
       m_profileMarker(profileMarker(m_path)),
+      m_watcher(new QFileSystemWatcher),
       m_desktop(sharedDesktopPrivacy()) {
     // Only the confirmed clear-and-stop action writes the optional desktop
     // setting. The ordinary Recents switch stays local to Folio.
@@ -495,20 +533,21 @@ Privacy::Privacy(QObject *parent)
                          }), this);
         m_desktopAllowsRecents = g_settings_get_boolean(m_desktop, desktopKey);
     }
-    // A chooser or a second process can replace the settings file, so watch
-    // and re-arm it and its parent. Check for drained I/O without blocking.
-    const auto reload = [this] { readOptions(); };
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, reload);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, reload);
+    // Registering a watch also touches the filesystem. Keep the watcher and
+    // automatic reads on the same worker; only publish policy on the UI thread.
+    auto *thread = new QThread;
+    connect(thread, &QThread::finished, m_watcher, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_watcher->moveToThread(thread);
+    const auto reload = [this] { refreshOptions(); };
+    connect(m_watcher, &QFileSystemWatcher::fileChanged, this, reload);
+    connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, reload);
+    thread->start();
     // Inode watches need not report loss or return of a mount view. Keep
     // checking even when all watches are armed; back off while unavailable.
     m_optionsRetry.setSingleShot(true);
     m_optionsRetry.setInterval(optionsRetryInitial);
-    connect(&m_optionsRetry, &QTimer::timeout, this, [this] {
-        if (!m_optionsAvailable)
-            m_optionsRetry.setInterval(qMin(2 * m_optionsRetry.interval(), optionsRetryMaximum));
-        readOptions(true);
-    });
+    connect(&m_optionsRetry, &QTimer::timeout, this, [this] { refreshOptions(true); });
     m_ioRetry.setInterval(100);
     connect(&m_ioRetry, &QTimer::timeout, this, [this] {
         if (checkFinishing())
@@ -519,6 +558,8 @@ Privacy::Privacy(QObject *parent)
 }
 
 Privacy::~Privacy() {
+    // Don't join a worker that may still be waiting on a mounted filesystem.
+    m_watcher->thread()->quit();
     g_clear_object(&m_desktop);
 }
 
@@ -683,6 +724,7 @@ bool Privacy::saveOptions(const QJsonObject &delta, const CommitOptions &commit)
     // Merge the changed options under a short writer lock, so two Folio
     // processes can't undo each other's choices. QSaveFile never exposes a
     // partial value, including after a failed save.
+    ++m_optionsWriteGeneration;
     auto stores = profileStores(m_path, m_profileMarker);
     if (!separateProfileStores(stores))
         return false;
@@ -718,29 +760,57 @@ bool Privacy::saveOptions(const QJsonObject &delta, const CommitOptions &commit)
     return true;
 }
 
-void Privacy::readOptions(bool periodic) {
-    auto stores = profileStores(m_path, m_profileMarker);
-    auto options = savedOptions(m_path, m_profileMarker, stores, m_seenOptions, m_probedStores);
-    // Reading existing preferences is not enough to admit optional work.
-    // Until the independent marker exists, stay private and keep trying.
-    if (m_seenOptions && !recordProfile(m_path, m_profileMarker))
-        options.reset();
+void Privacy::readOptions() {
+    applyOptions(OptionsRead::fromDisk(m_path, m_profileMarker, m_seenOptions, m_probedStores), false);
+}
+
+void Privacy::refreshOptions(bool periodic) {
+    if (m_refreshingOptions) {
+        m_reloadOptionsAfterRefresh |= !periodic;
+        return;
+    }
+    if (periodic && !m_optionsAvailable)
+        m_optionsRetry.setInterval(qMin(2 * m_optionsRetry.interval(), optionsRetryMaximum));
+
+    m_refreshingOptions = true;
+    const auto generation = m_optionsWriteGeneration;
+    auto *work = new QFutureWatcher<OptionsRead>(this);
+    connect(work, &QFutureWatcherBase::finished, this, [this, work, generation, periodic] {
+        auto read = work->result();
+        work->deleteLater();
+        const bool stale = generation != m_optionsWriteGeneration;
+        const bool reload = std::exchange(m_reloadOptionsAfterRefresh, false);
+        m_refreshingOptions = false;
+        // The reader may have opened the old file before a local save.
+        // Keep evidence of an existing profile, but not its stale policy.
+        if (stale)
+            m_seenOptions |= read.seenOptions;
+        else
+            applyOptions(std::move(read), periodic);
+        if (stale || reload)
+            refreshOptions();
+    });
+    QPromise<OptionsRead> promise;
+    promise.start();
+    work->setFuture(promise.future());
+    QMetaObject::invokeMethod(m_watcher, [path = m_path, marker = m_profileMarker, seen = m_seenOptions,
+                                           probed = m_probedStores, promise = std::move(promise)]() mutable {
+        promise.addResult(OptionsRead::fromDisk(path, marker, seen, std::move(probed)));
+        promise.finish();
+    }, Qt::QueuedConnection);
+}
+
+void Privacy::applyOptions(OptionsRead read, bool periodic) {
+    m_seenOptions = read.seenOptions;
+    m_probedStores = std::move(read.probedStores);
+    const auto &options = read.options;
     const bool wasAvailable = m_optionsAvailable;
     m_optionsAvailable = options.has_value();
     if (!periodic || wasAvailable != m_optionsAvailable) {
-        // Do not watch a rejected leaf's target. The named parent is enough
-        // to notice replacement; directory links still use their full route.
-        const auto watchPath = [](const QString &path) {
-            struct stat info{};
-            return ::lstat(QFile::encodeName(path).constData(), &info) == 0 && !S_ISREG(info.st_mode)
-                       ? directoryOf(path) : path;
-        };
-        QStringList paths{watchPath(m_path), watchPath(m_profileMarker)};
-        for (const auto *walk : {&stores.preferences, &stores.marker})
-            for (const auto &anchor : *walk)
-                if (anchor.path != "/")
-                    paths << anchor.path;
-        armPathWatch(m_watcher, paths, true);
+        QMetaObject::invokeMethod(m_watcher, [watcher = m_watcher, path = m_path, marker = m_profileMarker,
+                                               stores = std::move(read.stores)] {
+            watchProfileStores(*watcher, path, marker, stores);
+        }, Qt::QueuedConnection);
     }
     if (options) {
         if (!wasAvailable || !m_optionsRetry.isActive())
