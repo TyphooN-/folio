@@ -105,7 +105,7 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     connect(&Privacy::instance(), &Privacy::changed, this, [this] {
         // The fallback can disappear even while the Recents view stays shown.
         if (!m_parsing && m_path == recentPath() && m_recentWatchTarget == desktopRecentFile()
-            && !allowsDesktopRecentImport(Privacy::recentRecordingRevision()))
+            && !Privacy::instance().canWatchDesktopRecents())
             reload();
     });
     connect(&m_debounce, &QTimer::timeout, this, &FolderModel::reload);
@@ -494,8 +494,7 @@ bool FolderModel::watchRecentFile() {
     const auto state = separate ? recentIndexState(file) : RecentIndexState::Unsafe;
     // If the first import can't be saved, listRecent() can still show the
     // shared index. Follow it until Folio has its own file or import is off.
-    const bool fallback = state == RecentIndexState::Missing
-                          && allowsDesktopRecentImport(Privacy::recentRecordingRevision());
+    const bool fallback = state == RecentIndexState::Missing && Privacy::instance().canWatchDesktopRecents();
     const QString watched = fallback ? desktop : state == RecentIndexState::Regular ? file : QString();
     const bool targetChanged = m_recentWatchTarget != watched;
     m_recentWatchTarget = watched;

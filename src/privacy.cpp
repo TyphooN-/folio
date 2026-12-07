@@ -358,6 +358,13 @@ std::optional<QJsonObject> readOptionsFile(int fd) {
     return values;
 }
 
+Privacy::RecentRecording recordingPreference(const std::optional<QJsonObject> &options) {
+    using Recording = Privacy::RecentRecording;
+    if (!options || !options->value("recordRecents").toBool(true))
+        return Recording::Disabled;
+    return options->contains("recordRecents") ? Recording::FolioOnly : Recording::ImportDesktop;
+}
+
 // Only a profile with no settings and no evidence of prior settings gets
 // defaults. In a known profile, an absent leaf could be an offline location.
 std::optional<QJsonObject> savedOptions(const QString &path, const QString &profile, ProfileStores &stores,
@@ -826,7 +833,7 @@ void Privacy::applyOptions(OptionsRead read, bool periodic) {
 
     const auto allow = [&](const char *key, bool fallback = true) { return options && options->value(key).toBool(fallback); };
     const bool recents = allow("showRecents");
-    const bool record = allow("recordRecents");
+    const auto recording = recordingPreference(options);
     const bool reuse = allow("reuseThumbnails", allow("cacheThumbnails"));
     const bool save = allow("saveThumbnails", allow("cacheThumbnails"));
     const bool sorts = allow("rememberFolderSorts", allow("rememberActivity"));
@@ -840,10 +847,11 @@ void Privacy::applyOptions(OptionsRead read, bool periodic) {
         m_plugins.*option.member = enabled;
     }
     if (periodic && wasAvailable == m_optionsAvailable && !pluginsChanged && !sortsChanged && !pluginItemsChanged
-        && m_showRecents == recents && m_recordRecents == record && m_wantReuseThumbnails == reuse && m_wantSaveThumbnails == save)
+        && m_showRecents == recents && m_recentRecording == recording
+        && m_wantReuseThumbnails == reuse && m_wantSaveThumbnails == save)
         return;
     m_showRecents = recents;
-    m_recordRecents = record;
+    m_recentRecording = recording;
     m_wantReuseThumbnails = reuse;
     m_wantSaveThumbnails = save;
     m_rememberFolderSorts = sorts;
@@ -889,10 +897,7 @@ Privacy::RecentRecording Privacy::recentRecordingPreferences() {
     if (fd < 0)
         return errno == ENOENT && missingEntry(path) && missingEntry(marker)
                    ? RecentRecording::ImportDesktop : RecentRecording::Disabled;
-    const auto values = readOptionsFile(fd);
-    if (!values || !values->value("recordRecents").toBool(true))
-        return RecentRecording::Disabled;
-    return values->contains("recordRecents") ? RecentRecording::FolioOnly : RecentRecording::ImportDesktop;
+    return recordingPreference(readOptionsFile(fd));
 }
 
 quint64 Privacy::thumbnailCacheRevision() {
@@ -925,7 +930,7 @@ bool Privacy::writeCachedThumbnail(quint64 revision, const std::function<bool()>
 
 void Privacy::updatePolicies() {
     const bool recentsChanged = recentsGate().request(m_showRecents && m_desktopAllowsRecents);
-    recentRecordingGate().request(m_recordRecents && m_desktopAllowsRecents ? writeAccess : 0);
+    recentRecordingGate().request(recordRecents() && m_desktopAllowsRecents ? writeAccess : 0);
     const quint64 access = (m_wantReuseThumbnails ? readAccess : 0) | (m_wantSaveThumbnails ? writeAccess : 0);
     const bool thumbnailChanged = thumbnailGate().request(access);
     checkFinishing();

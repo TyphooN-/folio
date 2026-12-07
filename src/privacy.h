@@ -37,13 +37,14 @@ public:
         bool load = true, dropbox = true, localSend = true, tailscale = true, transcode = true;
         bool custom = true, polls = true, fileDetails = true;
     };
+    enum class RecentRecording { Disabled, FolioOnly, ImportDesktop };
 
     static Privacy &instance();
     static void registerQmlType();
 
     bool showRecents() const { return m_showRecents; }
     Q_INVOKABLE void setShowRecents(bool show, QWindow *owner = nullptr);
-    bool recordRecents() const { return m_recordRecents; }
+    bool recordRecents() const { return m_recentRecording != RecentRecording::Disabled; }
     Q_INVOKABLE void setRecordRecents(bool record, QWindow *owner = nullptr);
     bool desktopAllowsRecents() const { return m_desktopAllowsRecents; }
     bool finishingRecents() const { return m_finishingRecents; }
@@ -71,9 +72,12 @@ public:
     // can't revive an old result.
     static quint64 recentsRevision();
     static bool recentsAllowed();
-    enum class RecentRecording { Disabled, FolioOnly, ImportDesktop };
     static quint64 recentRecordingRevision();
     static bool mayRecordRecents(quint64 revision);
+    // Use the published preference for watch selection only, not for history I/O.
+    bool canWatchDesktopRecents() const {
+        return m_recentRecording == RecentRecording::ImportDesktop && mayRecordRecents(recentRecordingRevision());
+    }
     // Sample again under the Folio index's writer lock. A peer's opt-out
     // mustn't wait on our file watcher.
     static RecentRecording recentRecordingPreferences();
@@ -128,7 +132,7 @@ private:
     quint64 m_optionsWriteGeneration = 0;
     bool m_refreshingOptions = false, m_reloadOptionsAfterRefresh = false;
     bool m_showRecents = true;
-    bool m_recordRecents = true;
+    RecentRecording m_recentRecording = RecentRecording::ImportDesktop;
     bool m_desktopAllowsRecents = true;
     bool m_sharedDesktopSettings = false;
     bool m_wantReuseThumbnails = true;
