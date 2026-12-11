@@ -1,4 +1,5 @@
 #include "plugins.h"
+#include "privacy.h"
 #include "mounter.h"
 #include "translator.h"
 
@@ -177,9 +178,15 @@ QVariantList rowsOf(const Plugins::Manifest &plugin, const QJsonArray &rows) {
 
 } // namespace
 
-Plugins::Plugins(const QString &language, const QStringList &folders, const QString &settingsFile, QObject *parent)
+Plugins::Plugins(const QString &language, const QStringList &folders, const QString &settingsFile, QObject *parent,
+                 std::optional<bool> loadPlugins)
     : QObject(parent), m_language(language), m_folders(folders.isEmpty() ? defaultFolders() : folders),
-      m_settingsFile(settingsFile.isEmpty() ? QSettings().fileName() : settingsFile) {
+      m_settingsFile(settingsFile.isEmpty() ? QSettings().fileName() : settingsFile),
+      m_loadPlugins(loadPlugins.value_or(Privacy::instance().loadPlugins())) {
+    // Don't change the plugin set in a running process: a transfer or
+    // another command the user started may still be using it.
+    if (!m_loadPlugins)
+        return;
     // Actions wait for their command for as long as it takes (sending a
     // big file), in a pool of their own, so polls and reading the plugins
     // never wait behind them. Both pools' threads mostly wait on a command,
@@ -187,6 +194,10 @@ Plugins::Plugins(const QString &language, const QStringList &folders, const QStr
     // cores, a hanging poll would otherwise hold up every other plugin.
     m_actions.setMaxThreadCount(32);
     m_pool.setMaxThreadCount(32);
+    connect(&Privacy::instance(), &Privacy::rememberActivityChanged, this, [this] {
+        migrate();
+        rebuild();
+    });
     migrate();
     reload(true);
 }
@@ -537,6 +548,8 @@ void Plugins::setLanguage(const QString &language) {
 }
 
 void Plugins::reload(bool pollAll) {
+    if (!m_loadPlugins)
+        return;
     m_pollAll = m_pollAll || pollAll;
     const quint64 reading = ++m_reading;
     auto *watcher = new QFutureWatcher<QList<Manifest>>(this);
@@ -1020,6 +1033,8 @@ Plugins::Result Plugins::interpret(const Manifest &plugin, const QString &label,
 }
 
 QStringList Plugins::opened(const QString &plugin) const {
+    if (!Privacy::instance().rememberActivity())
+        return {};
     QSettings settings(m_settingsFile, QSettings::IniFormat);
     QStringList ids;
     const int count = settings.beginReadArray("opened/" + plugin);
@@ -1044,6 +1059,8 @@ void Plugins::writeOpened(const QString &plugin, const QStringList &ids) {
 }
 
 void Plugins::remember(const QString &itemPath) {
+    if (!Privacy::instance().rememberActivity())
+        return;
     const auto [plugin, id] = split(itemPath);
     const Manifest *m = manifest(plugin);
     if (!m || !m->opened || id.isEmpty())
@@ -1066,6 +1083,8 @@ void Plugins::forget(const QString &plugin, const QString &item) {
 }
 
 void Plugins::migrate() {
+    if (!Privacy::instance().rememberActivity())
+        return;
     // Before plugins, Folio itself remembered the tailnet machines opened,
     // by the same DNS names the Tailscale plugin's items go by.
     QSettings settings(m_settingsFile, QSettings::IniFormat);

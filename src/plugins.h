@@ -107,7 +107,7 @@ public:
     // then the user's. `settingsFile` keeps the opened items; empty means
     // Folio's own settings.
     explicit Plugins(const QString &language, const QStringList &folders = {}, const QString &settingsFile = {},
-                     QObject *parent = nullptr);
+                     QObject *parent = nullptr, std::optional<bool> loadPlugins = {});
     ~Plugins() override;
 
     QVariantList sections() const { return m_sections; }
@@ -224,6 +224,7 @@ private:
     QString m_language;
     QStringList m_folders;
     QString m_settingsFile;
+    const bool m_loadPlugins;
     QList<Manifest> m_manifests;
     // The latest output of each plugin whose poll works.
     QHash<QString, Output> m_outputs;

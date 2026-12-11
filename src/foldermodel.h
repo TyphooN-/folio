@@ -238,8 +238,11 @@ signals:
     void expandFailed(const QString &message);
 
 private:
+    friend class PrivacyTests;
     void setLoading(bool loading);
     void loadPath();
+    bool blockPrivateRecents();
+    void watchRecentFile();
     // A search of the folder and below, its matches shown as they're found.
     void searchHere(quint64 generation);
     // Matches just found, each put in its place in the folder's order.

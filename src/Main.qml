@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 import QtCore
+import Folio 1.0
 
 // The window: one bar across the top, under it the sidebar, one folder pane
 // or two side by side (Ctrl+Alt+N splits, Ctrl+W closes the right one).
@@ -80,9 +81,25 @@ ApplicationWindow {
     // without a circular binding back through `activePane.typing`.
     readonly property bool chooserTyping: !!chooserBar.item && chooserBar.item.typing
     readonly property bool chooserAsking: !!chooserBar.item && chooserBar.item.asking
+    readonly property bool privacyAsking: !!privacyConfirmation.item && privacyConfirmation.item.visible
+    readonly property bool privacyMessageVisible: privacyStatus.visible
     // Whether keys are going into a text field. The right pane can go before
     // the window does when it closes, leaving activePane null.
     readonly property bool typing: (!!activePane && activePane.typing) || chooserTyping
+    onPrivacyAskingChanged: if (!privacyAsking) Qt.callLater(() => {
+        if (activePane && !activePane.modalOpen)
+            activePane.focusView()
+    })
+
+    function confirmClearRecents() {
+        if (!activePane || activePane.modalOpen || !Privacy.canClearRecents)
+            return
+        privacyConfirmation.active = true
+        privacyConfirmation.item.ask(qsTr("Clear recent-file history?"),
+            qsTr("Permanently clears the shared Recents list. Only apps that follow the desktop setting stop recording. Your files aren't deleted."),
+            qsTr("Clear and Stop Recording"), () => Privacy.clearRecentsAndStopRecording(win), true)
+    }
+    function dismissPrivacyMessage() { privacyStatus.message = "" }
 
     // The process works in the folder the window used last shows, in the
     // pane used last, for Omarchy's terminal key to open there.
@@ -164,13 +181,65 @@ ApplicationWindow {
         enabled: win.settled
         opacity: win.settled ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: 100 } }
-        // A file chooser cancels on Escape that nothing inside wanted.
-        Keys.enabled: !!chooser
-        Keys.onEscapePressed: chooser.cancel()
+        // Escape that nothing inside wanted dismisses the window's privacy
+        // result first; otherwise it cancels a file chooser.
+        Keys.enabled: win.privacyMessageVisible || !!chooser
+        Keys.onEscapePressed: {
+            if (win.privacyMessageVisible)
+                win.dismissPrivacyMessage()
+            else if (chooser)
+                chooser.cancel()
+        }
+
+        // Privacy affects the whole window, including both sides of a split.
+        // Keep the full result visible without needing a pointer or a tooltip.
+        Rectangle {
+            id: privacyStatus
+            property string message: ""
+            property bool error: false
+            width: parent.width
+            visible: message.length > 0
+            height: visible ? Math.max(Math.round(40 * theme.textScale), Math.ceil(privacyRow.implicitHeight) + 8) : 0
+            color: error ? Qt.alpha(theme.red, 0.14) : Qt.alpha(theme.accent, 0.10)
+
+            function show(message, error) {
+                privacyStatus.error = error
+                privacyStatus.message = message
+                if (error)
+                    expiry.stop()
+                else
+                    expiry.restart()
+            }
+            Timer { id: expiry; interval: 5000; onTriggered: privacyStatus.message = "" }
+            Connections {
+                target: Privacy
+                function onFailed(message) { privacyStatus.show(message, true) }
+                function onRecentsCleared(message) { privacyStatus.show(message, false) }
+            }
+            RowLayout {
+                id: privacyRow
+                anchors.fill: parent
+                anchors.leftMargin: 24
+                anchors.rightMargin: 12
+                FolioText {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: privacyStatus.message
+                    wrapMode: Text.Wrap
+                    color: theme.brightForeground
+                }
+                IconButton {
+                    glyph: "close"
+                    text: qsTr("Dismiss")
+                    onClicked: win.dismissPrivacyMessage()
+                }
+            }
+        }
 
         // The bar across the top; the panes' path bars draw over it.
         readonly property int barHeight: Math.round(60 * theme.textScale)
         Rectangle {
+            y: privacyStatus.height
             width: parent.width
             height: parent.barHeight
             color: theme.background
@@ -179,6 +248,7 @@ ApplicationWindow {
 
         RowLayout {
             anchors.fill: parent
+            anchors.topMargin: privacyStatus.height
             anchors.bottomMargin: chooserBar.item ? chooserBar.item.barHeight : 0
             spacing: 0
 
@@ -216,6 +286,12 @@ ApplicationWindow {
             anchors.fill: parent
             active: !!chooser
             sourceComponent: ChooserBar { pane: win.activePane }
+        }
+        Loader {
+            id: privacyConfirmation
+            anchors.fill: parent
+            active: false
+            source: "ConfirmDialog.qml"
         }
 
         Loader {

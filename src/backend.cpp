@@ -1,6 +1,7 @@
 #include "backend.h"
 #include "fileops.h"
 #include "previewer.h"
+#include "privacy.h"
 
 #include <QClipboard>
 #include <QCoreApplication>
@@ -34,6 +35,11 @@ Backend::Backend(const QString &home, QObject *parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home) {
     liveBackends().append(this);
     m_folder.setFoldersFirst(foldersFirstDefault());
+    connect(&Privacy::instance(), &Privacy::rememberActivityChanged, this, [this] {
+        m_folder.setSortMode(sortFor(path()));
+        ++m_sortsRevision;
+        emit sortsChanged();
+    });
     m_noticeTimer.setSingleShot(true);
     m_noticeTimer.setInterval(4000);
     connect(&m_noticeTimer, &QTimer::timeout, this, [this] {
@@ -267,6 +273,8 @@ void updateSettings(const QString &file, Mutate &&mutate) {
 }
 
 QString Backend::sortFor(const QString &path) {
+    if (!Privacy::instance().rememberActivity())
+        return "name";
     const auto &sorts = cachedSettings(s_settingsFile).sorts;
     return sorts.contains(path) ? sorts.value(path) : inherited(sorts, path);
 }
@@ -276,6 +284,8 @@ bool Backend::foldersFirstDefault() {
 }
 
 void Backend::rememberSort(const QString &path, const QString &sort) {
+    if (!Privacy::instance().rememberActivity())
+        return;
     updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &sorts, bool &) {
         // An order the folder would take anyway is left to its parent, so
         // changing the parent's later changes it too.

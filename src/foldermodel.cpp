@@ -1,5 +1,6 @@
 #include "foldermodel.h"
 #include "fileops.h"
+#include "privacy.h"
 
 #include <QCache>
 #include <QCollator>
@@ -13,6 +14,7 @@
 #include <QXmlStreamReader>
 #include <QUrl>
 #include <QStandardPaths>
+#include <QThread>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -29,19 +31,28 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     // Copies, saves and downloads change a folder in bursts; wait for the
     // burst to settle instead of relisting on every event.
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(250);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+        if (m_path != recentPath())
+            m_debounce.start();
+    });
     // Recents' file is rewritten (replaced) by GTK, so it's watched again
     // after each change.
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &file) {
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] {
+        if (m_path != recentPath() || !Privacy::recentsAllowed())
+            return;
         m_debounce.start();
-        if (!m_watcher.files().contains(file) && QFileInfo::exists(file))
-            m_watcher.addPath(file);
+        watchRecentFile();
+    });
+    connect(&Privacy::instance(), &Privacy::recentsAllowedChanged, this, [this] {
+        if (!m_parsing && m_path == recentPath())
+            reload();
     });
     connect(&m_debounce, &QTimer::timeout, this, &FolderModel::reload);
     m_staleClear.setSingleShot(true);
@@ -86,8 +97,8 @@ QString FolderModel::cacheKey() const {
 }
 
 void FolderModel::remember() {
-    // Search results are a moment's question, not a folder to come back to.
-    if (!m_query.isEmpty())
+    // Search results and desktop history aren't cached folder listings.
+    if (!m_query.isEmpty() || m_path == recentPath())
         return;
     // The folder's own items: what's opened in place is closed on coming
     // back.
@@ -274,6 +285,10 @@ void FolderModel::setPath(const QString &path) {
         m_watcher.removePaths(m_watcher.directories());
     if (!m_watcher.files().isEmpty())
         m_watcher.removePaths(m_watcher.files());
+    // Never leave desktop history on screen as a stale listing while a
+    // different folder loads, even if it takes a while to answer.
+    if (m_path == recentPath())
+        clearEntries();
     m_path = clean;
     m_expanded.clear();
     m_open.clear();
@@ -289,6 +304,8 @@ void FolderModel::setPath(const QString &path) {
 }
 
 void FolderModel::loadPath() {
+    if (blockPrivateRecents())
+        return;
     // The old folder stays up while the new one is read, which locally takes
     // a few milliseconds: swapping straight from one to the other avoids an
     // empty frame between them. A slow listing (another machine's) clears it
@@ -313,10 +330,39 @@ void FolderModel::loadPath() {
             m_staleClear.start();
         }
     }
+    // Recents' file is watched by reload() only when the policy allows it.
     // Plugins' views have nothing to watch: their plugins are polled.
-    if (!isPluginView(m_path))
-        m_watcher.addPath(m_path == recentPath() ? recentFile() : m_path);
+    if (!isView(m_path))
+        m_watcher.addPath(m_path);
     reload();
+}
+
+bool FolderModel::blockPrivateRecents() {
+    if (m_path != recentPath() || Privacy::recentsAllowed())
+        return false;
+    ++m_generation;
+    *m_latest = m_generation;
+    m_debounce.stop();
+    m_staleClear.stop();
+    const auto paths = m_watcher.files() + m_watcher.directories();
+    if (!paths.isEmpty())
+        m_watcher.removePaths(paths);
+    setSelected({});
+    clearEntries();
+    setError({});
+    setLoading(false);
+    emit loaded();
+    return true;
+}
+
+void FolderModel::watchRecentFile() {
+    const QString file = recentFile();
+    if (!m_watcher.files().contains(file) && QFileInfo(file).isFile()) {
+        m_watcher.addPath(file);
+        // A replacement between isFile() and addPath() can be a directory.
+        if (m_watcher.directories().contains(file))
+            m_watcher.removePath(file);
+    }
 }
 
 namespace {
@@ -853,6 +899,8 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
                                               const QLocale &locale, bool foldersFirst) {
     if (path == recentPath()) {
         // Recents are always most recently used first; that's what they're for.
+        if (stop && stop())
+            return {};
         return listRecent(recentFile(), showHidden, 200, stop);
     }
     QVector<Entry> entries;
@@ -1196,43 +1244,80 @@ std::function<bool(const FolderModel::Entry &, const FolderModel::Entry &)> Fold
     };
 }
 
-// Recents are GTK's recently used files (~/.local/share/recently-used.xbel),
-// which every GTK and many other apps add to: the files still there, the
-// most recently used first.
+// Recents are GTK's recently used files (~/.local/share/recently-used.xbel):
+// the public files still there, the most recently used first.
 QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool showHidden, int limit,
                                                     const std::function<bool()> &stop) {
+    // A direct UI-thread call need not have constructed a model. Workers
+    // never construct the settings object and wait for the published policy.
+    if (const auto *app = QCoreApplication::instance(); app && app->thread() == QThread::currentThread())
+        Privacy::instance();
+    const quint64 policy = Privacy::recentsRevision();
     struct Used { QString path; QDateTime when; };
     QVector<Used> used;
-    QFile file(xbel);
-    if (file.open(QIODevice::ReadOnly)) {
+    const bool read = Privacy::accessRecents(policy, [&] {
+        const int fd = ::open(QFile::encodeName(xbel).constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0)
+            return false;
+        QFile file;
+        if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+            ::close(fd);
+            return false;
+        }
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+            return false;
         QXmlStreamReader xml(&file);
         while (!xml.atEnd()) {
-            if (xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QLatin1String("bookmark")) {
-                const auto attrs = xml.attributes();
-                const QUrl url(attrs.value("href").toString());
-                QDateTime when = QDateTime::fromString(attrs.value("visited").toString(), Qt::ISODate);
-                const QDateTime modified = QDateTime::fromString(attrs.value("modified").toString(), Qt::ISODate);
-                if (!when.isValid() || (modified.isValid() && modified > when))
-                    when = modified;
-                if (url.isLocalFile()) {
-                    // Fully decoded URLs can replace invalid percent-encoded
-                    // bytes with U+FFFD, pointing Recents at another item.
-                    const QString host = url.host();
-                    const QString path = url.path(QUrl::FullyDecoded);
-                    const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
-                    if ((host.isEmpty() || host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
-                        && path.startsWith(QLatin1Char('/')) && !raw.contains('\0') && QFile::encodeName(path) == raw)
-                        used.push_back({path, when});
+            if (policy != Privacy::recentsRevision())
+                return false;
+            if (xml.readNext() != QXmlStreamReader::StartElement || xml.name() != QLatin1String("bookmark"))
+                continue;
+            const auto attrs = xml.attributes();
+            const QUrl url(attrs.value("href").toString());
+            QDateTime when = QDateTime::fromString(attrs.value("visited").toString(), Qt::ISODate);
+            const QDateTime modified = QDateTime::fromString(attrs.value("modified").toString(), Qt::ISODate);
+            if (!when.isValid() || (modified.isValid() && modified > when))
+                when = modified;
+            // GTK marks resources only the registering apps should show.
+            // Read the complete bookmark before looking at its file at all.
+            bool privateEntry = false;
+            for (int depth = 1; depth > 0 && !xml.atEnd();) {
+                if (policy != Privacy::recentsRevision())
+                    return false;
+                const auto token = xml.readNext();
+                if (token == QXmlStreamReader::StartElement) {
+                    ++depth;
+                    if (xml.name() == QLatin1String("private")
+                        && xml.namespaceUri() == QLatin1String("http://www.freedesktop.org/standards/desktop-bookmarks"))
+                        privateEntry = true;
+                } else if (token == QXmlStreamReader::EndElement) {
+                    --depth;
                 }
             }
+            if (privateEntry || xml.hasError() || !url.isLocalFile())
+                continue;
+            // Fully decoded URLs can replace invalid percent-encoded
+            // bytes with U+FFFD, pointing Recents at another item.
+            const QString host = url.host();
+            const QString path = url.path(QUrl::FullyDecoded);
+            const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
+            if ((host.isEmpty() || host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
+                && path.startsWith(QLatin1Char('/')) && !raw.contains('\0') && QFile::encodeName(path) == raw)
+                used.push_back({path, when});
         }
-    }
+        return true;
+    });
+    if (!read || policy != Privacy::recentsRevision())
+        return {};
     std::stable_sort(used.begin(), used.end(), [](const Used &a, const Used &b) { return a.when > b.when; });
 
     QVector<Entry> entries;
     QStringList seen;
     QMimeDatabase mimes;
     for (const Used &u : used) {
+        if (policy != Privacy::recentsRevision())
+            return {};
         // Each check can wait on a slow drive, so leaving Recents stops it.
         if (stop && stop())
             break;
@@ -1244,7 +1329,7 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
         if (entries.size() == limit)
             break;
     }
-    return entries;
+    return policy == Privacy::recentsRevision() ? entries : QVector<Entry>{};
 }
 
 QVector<FolderModel::Entry> FolderModel::listItems(const QVariantList &items, const QString &query) {
@@ -1366,8 +1451,10 @@ int FolderModel::itemCount(const QString &folder, bool showHidden, const std::fu
 }
 
 void FolderModel::reload() {
-    if (m_path.isEmpty())
+    if (m_path.isEmpty() || blockPrivateRecents())
         return;
+    if (m_path == recentPath())
+        watchRecentFile();
     const quint64 generation = ++m_generation;
     setLoading(true);
 

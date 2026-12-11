@@ -37,6 +37,7 @@
 #include "notifications.h"
 #include "places.h"
 #include "plugins.h"
+#include "privacy.h"
 #include "theme.h"
 #include "thumbnails.h"
 #include "translator.h"
@@ -679,6 +680,7 @@ protected slots:
         qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
         qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
         qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
+        Privacy::registerQmlType();
         // Capture host state once and isolate XDG_CONFIG_HOME before any test
         // can construct Theme, Translator, or QSettings.
         initialXdgConfigHome = qgetenv("XDG_CONFIG_HOME");

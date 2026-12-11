@@ -24,6 +24,7 @@
 #include "places.h"
 #include "plugins.h"
 #include "previewer.h"
+#include "privacy.h"
 #include "theme.h"
 #include "thumbnails.h"
 #include "translator.h"
@@ -159,6 +160,7 @@ static void setUp(QGuiApplication &app) {
     qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
     qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
     qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
+    Privacy::registerQmlType();
 }
 
 // `folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE`:
@@ -275,7 +277,8 @@ struct Session {
     QQmlEngine engine;
     Windows windows;
 
-    Session() : plugins(translator.language()), windows(&engine, &plugins, &places) {
+    explicit Session(bool loadPlugins)
+        : plugins(translator.language(), {}, {}, nullptr, loadPlugins), windows(&engine, &plugins, &places) {
         // Installed before anything is translated, and every qsTr() binding is
         // re-evaluated when the Omarchy language changes.
         QCoreApplication::installTranslator(&translator);
@@ -355,10 +358,13 @@ int main(int argc, char *argv[]) {
     // their own, so a window rule can float them.
     app.setDesktopFileName(chooser ? "folio-chooser" : "folio");
 
+    // The chooser delays making its Session until a dialog arrives, but
+    // whether to load plugins belongs to this process's launch.
+    const bool loadPlugins = Privacy::instance().loadPlugins();
     std::unique_ptr<Session> session;
     const auto ensureSession = [&]() -> Windows * {
         if (!session)
-            session = std::make_unique<Session>();
+            session = std::make_unique<Session>(loadPlugins);
         return &session->windows;
     };
 

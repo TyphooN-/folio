@@ -71,7 +71,7 @@ FocusScope {
     // Whether a path is being typed in the pane's bar.
     readonly property bool editingPath: pathBar.editing
     // Whether a modal dialog or the shortcuts overlay covers the pane.
-    readonly property bool modalOpen: asking || (!!host && (!!host.helpVisible || !!host.chooserAsking))
+    readonly property bool modalOpen: asking || (!!host && (!!host.helpVisible || !!host.chooserAsking || !!host.privacyAsking))
     readonly property bool typing: modalOpen || pathBar.editing || pathBar.searchFocused || (!!host && !!host.chooserTyping)
     // Whether one of the pane's dialogs is up, waiting on an answer.
     readonly property bool asking: (!!dialogLoader.item && dialogLoader.item.visible)
@@ -224,9 +224,12 @@ FocusScope {
     Shortcut {
         sequence: "Escape"
         enabled: pane.keys && fileOps.busy.length === 0
-                 && (backend.message.length > 0 || backend.folder.selectedCount > 1 || backend.folder.query.length > 0)
+                 && (pane.host?.privacyMessageVisible || backend.message.length > 0
+                     || backend.folder.selectedCount > 1 || backend.folder.query.length > 0)
         onActivated: {
-            if (backend.message.length > 0)
+            if (pane.host?.privacyMessageVisible)
+                pane.host.dismissPrivacyMessage()
+            else if (backend.message.length > 0)
                 backend.dismissMessage()
             else if (backend.folder.selectedCount > 1)
                 backend.folder.selectOnly(view.item ? view.item.currentIndex : -1)
@@ -523,7 +526,7 @@ FocusScope {
         // at cold start.
         Loader {
             id: view
-            enabled: !pane.asking
+            enabled: !pane.asking && !pane.host?.privacyAsking
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.leftMargin: pane.viewMode === "grid" ? 24 : pane.viewMode === "list" ? 20 : 0

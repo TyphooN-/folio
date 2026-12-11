@@ -136,6 +136,29 @@ Row {
         onActivated: buttons.openMenu(filterMenu, filterButton)
     }
 
+    IconButton {
+        id: privacyButton
+        quiet: true
+        glyphSize: 13
+        implicitWidth: buttons.buttonSize
+        implicitHeight: buttons.buttonSize
+        glyph: "privacy"
+        text: qsTr("Privacy")
+        active: privacyMenu.visible
+        onClicked: privacyMenu.visible ? privacyMenu.close() : buttons.openMenu(privacyMenu, privacyButton)
+
+        PrivacyMenu {
+            id: privacyMenu
+            objectName: "privacyMenu"
+            onClearRecentsRequested: Qt.callLater(() => buttons.host?.confirmClearRecents())
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: buttons.host && !buttons.host.helpVisible && !buttons.pane.modalOpen && !privacyMenu.visible
+        onActivated: buttons.openMenu(privacyMenu, privacyButton)
+    }
+
     Loader {
         id: sortMenuLoader
         active: false

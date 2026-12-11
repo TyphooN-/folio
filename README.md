@@ -30,7 +30,22 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 | Ctrl+P | Pin the folder |
 | Ctrl+N, Ctrl+Alt+N | New window, split |
 | Tab, Shift+Tab | Sidebar, panes and details |
+| Ctrl+, | Privacy options |
 | ? | Every other shortcut |
+
+## Privacy
+
+Open **Privacy** with the shield at the bottom of the sidebar or **Ctrl+,**. The options are shared by Files and its file chooser. They keep the usual behavior until you turn one off:
+
+- **Show recent files** controls whether Files reads and shows the desktop's shared Recents list. Use the × on the Recents row (or Delete while the row has keyboard focus) to hide it, and turn this option back on to restore it. Hiding doesn't delete history or stop recording. Files leaves out items marked private by other apps and respects GNOME's `remember-recent-files` setting when available.
+- **Cache previews on disk** controls Files' use of the shared thumbnail cache (`$XDG_CACHE_HOME/thumbnails`) and its own large preview cache (`$XDG_CACHE_HOME/folio/sharp`). Turning it off leaves existing caches alone and still lets Files make previews on demand.
+- **Remember sorts and plugin history** controls saving and reusing folder sort orders and recently opened plugin items. Turning it off leaves the saved choices untouched. You can still sort the current folder, and plugins can still show their full views.
+- **Load plugins (next launch)** controls whether new Files and file chooser processes load plugins, including Dropbox, Tailscale and LocalSend. This doesn't interrupt running commands or transfers. Third-party thumbnailers are separate from Files plugins.
+- **Clear Recents and stop recording…** asks before turning off Recents in Files, turning off `remember-recent-files` in the default desktop dconf profile, and deleting the shared `recently-used.xbel` list. This needs the system's desktop privacy schema and a setting that's writable or already off. A `DCONF_PROFILE` or `GSETTINGS_SCHEMA_DIR` override or a non-dconf backend disables the action. Your files are not deleted, and apps that use a different settings store or ignore the setting can still keep history. To start again, turn recording back on in the desktop settings, then enable **Show recent files** in Files. Deleted entries aren't restored.
+
+New Recents and cache work stops when you turn it off. If a disk operation already started, the menu can briefly show that it's finishing. If Files can't read its privacy preferences (`$XDG_CONFIG_HOME/folio/privacy.json`), it keeps these features off rather than guessing.
+
+These controls aren't a private-browsing mode. They don't change bookmarks, Trash, the clipboard, or what applications, thumbnailers and network services keep themselves.
 
 ## Open and save dialogs
 
