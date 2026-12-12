@@ -640,13 +640,17 @@ private slots:
     void slowPreferenceRefreshKeepsEventLoopResponsive_data()
     {
         QTest::addColumn<bool>("periodic");
-        QTest::newRow("timer") << true;
-        QTest::newRow("file-watch") << false;
+        QTest::addColumn<bool>("waitForPause");
+        QTest::newRow("timer") << true << false;
+        QTest::newRow("file-watch") << false << false;
+        QTest::newRow("timer-deadline") << true << true;
+        QTest::newRow("file-watch-deadline") << false << true;
     }
 
     void slowPreferenceRefreshKeepsEventLoopResponsive()
     {
         QFETCH(bool, periodic);
+        QFETCH(bool, waitForPause);
         QTemporaryDir profile;
         QVERIFY(profile.isValid());
         const QString config = profile.filePath("config"), prefs = config + "/folio/privacy.json";
@@ -662,8 +666,11 @@ private slots:
         // Drain startup's watch registration before replacing the inode.
         auto *watcher = privacy.m_watcher;
         bool watchingPreferences = false;
-        QVERIFY(QMetaObject::invokeMethod(watcher, [&] { watchingPreferences = watcher->files().contains(prefs); },
-                                          Qt::BlockingQueuedConnection));
+        QVERIFY(QMetaObject::invokeMethod(watcher, [&] {
+            watchingPreferences = watcher->files().contains(prefs);
+            if (periodic && waitForPause)
+                watcher->blockSignals(true);
+        }, Qt::BlockingQueuedConnection));
         QVERIFY(watchingPreferences);
 
         const auto delay = std::make_shared<DelayedPreferencesOpen>();
@@ -686,6 +693,36 @@ private slots:
         QTimer::singleShot(0, &privacy, [delay, &eventServedDuringRead] { eventServedDuringRead = !delay->returned.load(); });
         QTRY_VERIFY2_WITH_TIMEOUT(eventServedDuringRead,
                                  "The UI must process events while the preferences open is stalled", 1000);
+
+        if (waitForPause) {
+            const auto revision = Privacy::thumbnailCacheRevision();
+            QVERIFY(Privacy::canReuseThumbnails(revision) && Privacy::canSaveThumbnails(revision));
+            QTRY_VERIFY2_WITH_TIMEOUT(optionalWorkOff(privacy),
+                                     "A stalled refresh must pause optional work before the read returns", 2000);
+            QVERIFY(!delay->returned.load());
+            QVERIFY(privacy.pluginPolicyAtLaunch().load);
+            QVERIFY(!Privacy::recentsAllowed() && !Privacy::mayRecordRecents(Privacy::recentRecordingRevision()));
+            const auto paused = Privacy::thumbnailCacheRevision();
+            QVERIFY(!Privacy::canReuseThumbnails(paused) && !Privacy::canSaveThumbnails(paused));
+            QCOMPARE(contents(prefs), original);
+
+            // The worker already holds the old inode. A peer can change the
+            // permissions before it returns, even without a watch notification.
+            QSaveFile peer(prefs);
+            QVERIFY(peer.open(QIODevice::WriteOnly));
+            const QByteArray changed = R"({"saveThumbnails":false})";
+            QCOMPARE(peer.write(changed), changed.size());
+            QVERIFY(peer.commit());
+            connect(&privacy, &Privacy::changed, &privacy, [&] { restoredOldValue |= privacy.saveThumbnails(); });
+            delay->release.release();
+            QTRY_VERIFY_WITH_TIMEOUT(privacy.reuseThumbnails() && privacy.showRecents() && privacy.recordRecents(), 3500);
+            QVERIFY(delay->returned.load());
+            QVERIFY(!restoredOldValue && !privacy.saveThumbnails());
+            QVERIFY(!Privacy::canReuseThumbnails(revision) && !Privacy::canSaveThumbnails(revision));
+            QVERIFY(privacy.rememberFolderSorts() && privacy.rememberPluginItems());
+            QCOMPARE(contents(prefs), changed);
+            return;
+        }
 
         // The stalled poll holds the old value. It must not undo a save made
         // while local I/O is available, even briefly, when it finally returns.

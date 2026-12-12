@@ -118,18 +118,19 @@ private:
     void readOptions();
     void refreshOptions(bool periodic = false);
     void applyOptions(OptionsRead read, bool periodic);
+    void publishOptions(const OptionsRead &read, bool skipUnchanged);
     void readDesktopPolicy();
     void updatePolicies();
     bool checkFinishing();
 
     const QString m_path, m_profileMarker;
     QFileSystemWatcher *const m_watcher;
-    QTimer m_ioRetry, m_optionsRetry;
+    QTimer m_ioRetry, m_optionsRetry, m_optionsDeadline;
     _GSettings *m_desktop = nullptr;
     bool m_seenOptions = false;
     bool m_optionsAvailable = false;
     QStringList m_probedStores;
-    quint64 m_optionsWriteGeneration = 0;
+    quint64 m_optionsGeneration = 0;
     bool m_refreshingOptions = false, m_reloadOptionsAfterRefresh = false;
     bool m_showRecents = true;
     RecentRecording m_recentRecording = RecentRecording::ImportDesktop;

@@ -47,6 +47,7 @@ constexpr auto desktopPath = "/org/gnome/desktop/privacy/";
 constexpr auto desktopKey = "remember-recent-files";
 constexpr qint64 optionsSizeLimit = 8192;
 constexpr int optionsCheckInterval = 2000;
+constexpr int optionsReadTimeout = 1000;
 constexpr int optionsRetryInitial = 1000, optionsRetryMaximum = 30000;
 constexpr quint64 readAccess = 1, writeAccess = 2, accessMask = readAccess | writeAccess;
 
@@ -555,6 +556,15 @@ Privacy::Privacy(QObject *parent)
     m_optionsRetry.setSingleShot(true);
     m_optionsRetry.setInterval(optionsRetryInitial);
     connect(&m_optionsRetry, &QTimer::timeout, this, [this] { refreshOptions(true); });
+    // The watcher thread itself may be stuck in a filesystem call. Revoke
+    // access here without waiting for it or queuing more work behind it.
+    m_optionsDeadline.setSingleShot(true);
+    m_optionsDeadline.setInterval(optionsReadTimeout);
+    connect(&m_optionsDeadline, &QTimer::timeout, this, [this] {
+        ++m_optionsGeneration;
+        m_optionsAvailable = false;
+        publishOptions({}, false);
+    });
     m_ioRetry.setInterval(100);
     connect(&m_ioRetry, &QTimer::timeout, this, [this] {
         if (checkFinishing())
@@ -731,7 +741,7 @@ bool Privacy::saveOptions(const QJsonObject &delta, const CommitOptions &commit)
     // Merge the changed options under a short writer lock, so two Folio
     // processes can't undo each other's choices. QSaveFile never exposes a
     // partial value, including after a failed save.
-    ++m_optionsWriteGeneration;
+    ++m_optionsGeneration;
     auto stores = profileStores(m_path, m_profileMarker);
     if (!separateProfileStores(stores))
         return false;
@@ -780,16 +790,19 @@ void Privacy::refreshOptions(bool periodic) {
         m_optionsRetry.setInterval(qMin(2 * m_optionsRetry.interval(), optionsRetryMaximum));
 
     m_refreshingOptions = true;
-    const auto generation = m_optionsWriteGeneration;
+    if (m_optionsAvailable)
+        m_optionsDeadline.start();
+    const auto generation = m_optionsGeneration;
     auto *work = new QFutureWatcher<OptionsRead>(this);
     connect(work, &QFutureWatcherBase::finished, this, [this, work, generation, periodic] {
+        m_optionsDeadline.stop();
         auto read = work->result();
         work->deleteLater();
-        const bool stale = generation != m_optionsWriteGeneration;
+        const bool stale = generation != m_optionsGeneration;
         const bool reload = std::exchange(m_reloadOptionsAfterRefresh, false);
         m_refreshingOptions = false;
-        // The reader may have opened the old file before a local save.
-        // Keep evidence of an existing profile, but not its stale policy.
+        // A local save or a timeout invalidates the open file. Keep evidence
+        // of a known profile, but require a fresh read before restoring access.
         if (stale)
             m_seenOptions |= read.seenOptions;
         else
@@ -831,6 +844,11 @@ void Privacy::applyOptions(OptionsRead read, bool periodic) {
             return; // The unavailable state was already published.
     }
 
+    publishOptions(read, periodic && wasAvailable == m_optionsAvailable);
+}
+
+void Privacy::publishOptions(const OptionsRead &read, bool skipUnchanged) {
+    const auto &options = read.options;
     const auto allow = [&](const char *key, bool fallback = true) { return options && options->value(key).toBool(fallback); };
     const bool recents = allow("showRecents");
     const auto recording = recordingPreference(options);
@@ -846,7 +864,7 @@ void Privacy::applyOptions(OptionsRead read, bool periodic) {
         pluginsChanged |= (m_plugins.*option.member != enabled);
         m_plugins.*option.member = enabled;
     }
-    if (periodic && wasAvailable == m_optionsAvailable && !pluginsChanged && !sortsChanged && !pluginItemsChanged
+    if (skipUnchanged && !pluginsChanged && !sortsChanged && !pluginItemsChanged
         && m_showRecents == recents && m_recentRecording == recording
         && m_wantReuseThumbnails == reuse && m_wantSaveThumbnails == save)
         return;
