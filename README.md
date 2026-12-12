@@ -36,7 +36,7 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 
 ## Settings
 
-Click the gear at the bottom of the sidebar or press **Ctrl+,** in Files or the file chooser. **General** lets you show hidden files in the current pane, sort folders first across panes, and reset the current pane's grid zoom.
+Click the gear at the bottom of the sidebar or press **Ctrl+,** in Files or the file chooser. **General** lets you show hidden files and reset grid zoom in the current pane. **Folders first** is in the Sort menu.
 
 ### Privacy
 

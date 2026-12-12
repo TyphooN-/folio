@@ -147,14 +147,6 @@ FolioDialog {
             checked: !!sheet.folder && sheet.folder.showHidden
             onChangeRequested: value => sheet.folder.showHidden = value
         }
-        SettingToggle {
-            objectName: "foldersFirst"
-            text: qsTr("Folders first")
-            explanation: qsTr("Group folders before files in all panes.")
-            enabled: !!sheet.folder
-            checked: !!sheet.folder && sheet.folder.foldersFirst
-            onChangeRequested: value => sheet.targetPane.paneBackend.setFoldersFirst(value)
-        }
         PlainButton {
             objectName: "resetGridZoom"
             Layout.fillWidth: true

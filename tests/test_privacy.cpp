@@ -1256,24 +1256,18 @@ private slots:
         QCOMPARE(f.window->property("activePane").value<QQuickItem *>(), f.rightPane);
         QVERIFY(f.leftPane->setProperty("zoom", 1.25));
         QVERIFY(f.rightPane->setProperty("zoom", 1.5));
-        const bool foldersFirst = f.leftBackend->folder()->foldersFirst();
-        const auto restoreSort = qScopeGuard([&] { f.leftBackend->setFoldersFirst(foldersFirst); });
         const auto before = contents(optionsFile());
 
         QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
         QTRY_VERIFY(settingsDialog(f.window));
         auto *dialog = settingsDialog(f.window);
         QCOMPARE(dialog->property("section").toString(), QString("general"));
+        QVERIFY(!dialog->findChild<QQuickItem *>("foldersFirst"));
         QVERIFY(tabToSetting(f.window, dialog->findChild<QQuickItem *>("showHiddenFiles")));
         QTest::keyClick(f.window, Qt::Key_Space);
         QTRY_COMPARE(f.rightBackend->folder()->count(), 2);
         QCOMPARE(f.leftBackend->folder()->count(), 1);
         QVERIFY(f.rightBackend->folder()->showHidden() && !f.leftBackend->folder()->showHidden());
-
-        QVERIFY(tabToSetting(f.window, dialog->findChild<QQuickItem *>("foldersFirst")));
-        QTest::keyClick(f.window, Qt::Key_Space);
-        QCOMPARE(f.leftBackend->folder()->foldersFirst(), !foldersFirst);
-        QCOMPARE(f.rightBackend->folder()->foldersFirst(), !foldersFirst);
 
         QVERIFY(tabToSetting(f.window, dialog->findChild<QQuickItem *>("resetGridZoom")));
         QTest::keyClick(f.window, Qt::Key_Return);
@@ -1966,6 +1960,7 @@ private slots:
         QTRY_VERIFY(settingsDialog(window));
         auto *dialogItem = settingsDialog(window);
         QCOMPARE(dialogItem->property("section").toString(), QString("general"));
+        QVERIFY(!dialogItem->findChild<QQuickItem *>("foldersFirst"));
         auto *card = dialogItem->findChild<QQuickItem *>("dialogCard");
         QVERIFY(card);
         const QRectF viewport(0, 0, window->width(), window->height());
