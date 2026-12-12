@@ -126,7 +126,7 @@ Rectangle {
             }
             // The files beside the one rested on, read ahead out of sight.
             Repeater {
-                model: big.ahead
+                model: GeneralSettings.fileThumbnails ? big.ahead : []
                 Image {
                     required property var modelData
                     visible: false
@@ -140,7 +140,8 @@ Rectangle {
                 // As many pixels as it's drawn with, in steps, so resizing
                 // the window doesn't read it again at every width.
                 readonly property int pixels: Math.min(8192, Math.ceil(Math.max(width, height) * Screen.devicePixelRatio / 512) * 512)
-                readonly property bool shown: pane.hasItem && !pane.isDir && !pane.listed && !pane.pluginItem && !pane.invalidLink
+                readonly property bool shown: GeneralSettings.fileThumbnails && pane.hasItem
+                                             && !pane.isDir && !pane.listed && !pane.pluginItem && !pane.invalidLink
                 // The file the cursor last rested on, and those read ahead.
                 property string rested: ""
                 property var ahead: []

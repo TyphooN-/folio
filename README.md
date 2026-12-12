@@ -36,7 +36,14 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 
 ## Settings
 
-Click the gear at the bottom of the sidebar or press **Ctrl+,** in Files or the file chooser. **General** lets you show hidden files and reset grid zoom in the current pane. **Folders first** is in the Sort menu.
+Click the gear at the bottom of the sidebar or press **Ctrl+,** in Files or the file chooser.
+
+### General
+
+- **Start in** sets the folder for launching Files without a path. Enter its path or choose **Use current folder**. Files opens Home if the folder is unavailable. This does not change Ctrl+N, Open/Save, or “Show in folder.”
+- **New window view** chooses **Last used**, **Columns**, **List**, or **Grid** for new Files windows. It does not change open windows or the file chooser's view.
+- **File thumbnails** switches between thumbnails and icons while browsing, including in the file chooser. Space still opens a preview, and this switch does not change disk-cache permissions under Privacy.
+- **Show hidden files** and **Reset grid zoom** apply to the current pane. **Folders first** is in the Sort menu.
 
 ### Privacy
 

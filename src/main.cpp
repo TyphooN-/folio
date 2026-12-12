@@ -20,6 +20,7 @@
 #include "dragpicture.h"
 #include "filemanager1.h"
 #include "foldermodel.h"
+#include "generalsettings.h"
 #include "helddrag.h"
 #include "inputmode.h"
 #include "kineticscroll.h"
@@ -163,6 +164,7 @@ static void setUp(QGuiApplication &app) {
     qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
     qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
     qmlRegisterType<HeldDrag>("Folio", 1, 0, "HeldDrag");
+    GeneralSettings::registerQml();
     InputMode::registerQml();
     Privacy::registerQmlType();
 }

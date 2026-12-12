@@ -240,6 +240,18 @@ printf '%s\n' '{"items":[{"id":"one","name":"One"},{"id":"two","name":"Two"}]}'
         return window->activeFocusItem() == control;
     }
 
+    // Whether anything under `item` shows an automatic thumbnail.
+    static bool showsThumbnail(const QQuickItem *item)
+    {
+        const QUrl source = item->property("source").toUrl();
+        if (source.scheme() == "image" && source.host() == "thumb")
+            return true;
+        for (auto *child : item->childItems())
+            if (showsThumbnail(child))
+                return true;
+        return false;
+    }
+
     static bool selectSettingsPage(QQuickWindow *window, const char *tab, const QString &page)
     {
         auto *dialog = settingsDialog(window);
@@ -1243,6 +1255,267 @@ private slots:
         QCOMPARE(contents(shared), history);
         QCOMPARE(contents(document), QByteArray("document"));
         QCOMPARE(contents(next), QByteArray("next"));
+    }
+
+    void startupFolderOnlyAppliesToAPathlessFilesLaunch()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("Start here"));
+        const QString start = dir.filePath("Start here"), file = dir.filePath("example.txt");
+        write(file, "example");
+        QString selected;
+        QCOMPARE(Windows::startPath({}, &selected), QDir::homePath());
+
+        QSettings settings;
+        settings.setValue("startFolder", start);
+        settings.sync();
+        QCOMPARE(Windows::startPath({}, &selected), start);
+        QVERIFY(selected.isEmpty());
+        QCOMPARE(Windows::startPath(dir.path(), &selected), dir.path());
+        QCOMPARE(Windows::startPath(QUrl::fromLocalFile(file).toString(), &selected), dir.path());
+        QCOMPARE(selected, QString("example.txt"));
+        QCOMPARE(Windows::startPath(dir.filePath("missing"), &selected), QDir::homePath());
+
+        QVERIFY(QDir().rmdir(start));
+        QCOMPARE(Windows::startPath({}, &selected), QDir::homePath());
+        QCOMPARE(settings.value("startFolder").toString(), start);
+    }
+
+    void settingsStartupFolderCanBeSavedAndReset()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString child = dir.filePath("Start here");
+        QVERIFY(QDir().mkdir(child));
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 1);
+        QVERIFY(f.ready);
+        QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsDialog(f.window));
+        auto *dialog = settingsDialog(f.window);
+        auto *field = dialog->findChild<QQuickItem *>("startFolder");
+        QVERIFY(tabToSetting(f.window, field));
+        QVERIFY(field->setProperty("text", child));
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QCOMPARE(Windows::startPath({}, nullptr), child);
+        QCOMPARE(f.backend->path(), dir.path());
+
+        QVERIFY(field->setProperty("text", dir.filePath("missing")));
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QVERIFY(!dialog->property("errorMessage").toString().isEmpty());
+        QCOMPARE(Windows::startPath({}, nullptr), child);
+
+        QVERIFY(tabToSetting(f.window, dialog->findChild<QQuickItem *>("useCurrentStartFolder")));
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QCOMPARE(Windows::startPath({}, nullptr), dir.path());
+        QCOMPARE(field->property("text").toString(), dir.path());
+        QVERIFY(dialog->property("errorMessage").toString().isEmpty());
+
+        QVERIFY(tabToSetting(f.window, dialog->findChild<QQuickItem *>("resetStartFolder")));
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QCOMPARE(Windows::startPath({}, nullptr), QDir::homePath());
+        QVERIFY(field->property("text").toString().isEmpty());
+    }
+
+    void settingsNewWindowViewLeavesOpenWindowsAndTheChooserAlone()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        write(dir.filePath("photo.txt"), "photo");
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 1);
+        QVERIFY(f.ready);
+        // The window saves its last-used view after a short delay. Let that
+        // land first, or the new window below could save its own default.
+        QTRY_COMPARE(QSettings().value("viewMode").toString(), QString("list"));
+        QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsDialog(f.window));
+        auto *dialog = settingsDialog(f.window);
+        auto *view = dialog->findChild<QQuickItem *>("newWindowView");
+        QVERIFY(tabToSetting(f.window, view));
+        QTest::keyClick(f.window, Qt::Key_Return);
+        auto *menu = dialog->findChild<QObject *>("newWindowViewMenu");
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        auto *grid = menuItemAt(menu, 3);
+        QVERIFY(grid);
+        QCOMPARE(grid->property("text").toString(), QString("Grid"));
+        clickItem(f.window, grid);
+        QTRY_VERIFY(!menu->property("opened").toBool());
+        QCOMPARE(QSettings().value("newWindowView").toString(), QString("grid"));
+        QCOMPARE(f.pane->property("viewMode").toString(), QString("list"));
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_VERIFY(!settingsDialog(f.window));
+
+        const auto newWindow = [](const QWindowList &before) -> QQuickWindow * {
+            for (auto *window : QGuiApplication::topLevelWindows())
+                if (!before.contains(window))
+                    if (auto *quick = qobject_cast<QQuickWindow *>(window))
+                        return quick;
+            return nullptr;
+        };
+        const auto beforeFiles = QGuiApplication::topLevelWindows();
+        QTest::keyClick(f.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(f.windows->latest() != f.backend);
+        QCOMPARE(f.windows->latest()->path(), dir.path());
+        auto *files = newWindow(beforeFiles);
+        QVERIFY(files);
+        QCOMPARE(files->property("viewMode").toString(), QString("grid"));
+        QCOMPARE(files->property("activePane").value<QQuickItem *>()->property("viewMode").toString(), QString("grid"));
+        // Opening the pinned Files view must not replace the legacy last-used
+        // view shared with the file chooser.
+        QTRY_COMPARE(QSettings().value("viewMode").toString(), QString("list"));
+        ChooserRequest request;
+        request.title = "Open a file";
+        request.folder = dir.path();
+        QList<uint> replies;
+        ChooserDialog chooser(request, ":1.1", [&](uint code, const QVariantMap &) { replies << code; });
+        const auto beforeChooser = QGuiApplication::topLevelWindows();
+        auto *backend = f.windows->open(request.folder, {}, &chooser);
+        QVERIFY(backend);
+        auto *window = newWindow(beforeChooser);
+        QVERIFY(window);
+        QCOMPARE(backend->path(), request.folder);
+        QCOMPARE(window->property("viewMode").toString(), QString("list"));
+        QVERIFY(replies.isEmpty());
+        window->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+
+    void settingsCanReplaceAutomaticThumbnailsWithIcons_data()
+    {
+        QTest::addColumn<QString>("view");
+        QTest::newRow("columns") << QString("columns");
+        QTest::newRow("list") << QString("list");
+        QTest::newRow("grid") << QString("grid");
+    }
+
+    void settingsCanReplaceAutomaticThumbnailsWithIcons()
+    {
+        QFETCH(QString, view);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QImage photo(48, 32, QImage::Format_RGB32);
+        photo.fill(Qt::red);
+        QVERIFY(photo.save(dir.filePath("a.png")));
+        QVERIFY(photo.save(dir.filePath("b.png")));
+        write(dir.filePath("notes.md"), "A text page");
+        FolioWindowFixture f(dir.path(), dir.path(), view, QSize(1280, 800), 3);
+        QVERIFY(f.ready);
+        QTRY_VERIFY(showsThumbnail(f.pane));
+        const auto before = contents(optionsFile());
+        QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsDialog(f.window));
+        auto *toggle = settingsDialog(f.window)->findChild<QQuickItem *>("fileThumbnails");
+        QVERIFY(tabToSetting(f.window, toggle));
+        QVERIFY(toggle->property("checked").toBool());
+        QTest::keyClick(f.window, Qt::Key_Space);
+        QTRY_VERIFY(!toggle->property("checked").toBool());
+        QTRY_VERIFY(!showsThumbnail(f.pane));
+        QVERIFY(QSettings().contains("fileThumbnails"));
+        QVERIFY(!QSettings().value("fileThumbnails").toBool());
+        QCOMPARE(contents(optionsFile()), before);
+
+        QTest::keyClick(f.window, Qt::Key_Space);
+        QTRY_VERIFY(toggle->property("checked").toBool());
+        QTRY_VERIFY(showsThumbnail(f.pane));
+        QCOMPARE(contents(optionsFile()), before);
+    }
+
+    void newWindowsAndSettingsPickUpSavedGeneralChoices()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 0);
+        QVERIFY(f.ready);
+        QSettings settings;
+        settings.setValue("newWindowView", QString("grid"));
+        settings.sync();
+
+        const auto before = QGuiApplication::topLevelWindows();
+        QVERIFY(f.windows->open(dir.path()));
+        QQuickWindow *newWindow = nullptr;
+        for (auto *window : QGuiApplication::topLevelWindows())
+            if (!before.contains(window))
+                newWindow = qobject_cast<QQuickWindow *>(window);
+        QVERIFY(newWindow);
+        QCOMPARE(newWindow->property("viewMode").toString(), QString("grid"));
+        QCOMPARE(f.pane->property("viewMode").toString(), QString("list"));
+        newWindow->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        settings.setValue("fileThumbnails", false);
+        settings.setValue("startFolder", dir.path());
+        settings.sync();
+        f.window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowFocused(f.window));
+        QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsDialog(f.window));
+        auto *dialog = settingsDialog(f.window);
+        auto *folder = dialog->findChild<QQuickItem *>("startFolder");
+        auto *thumbnails = dialog->findChild<QQuickItem *>("fileThumbnails");
+        QVERIFY(folder && thumbnails);
+        QCOMPARE(folder->property("text").toString(), dir.path());
+        QVERIFY(!thumbnails->property("checked").toBool());
+    }
+
+    void openWindowsFollowGeneralChoicesSavedElsewhere()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QImage photo(48, 32, QImage::Format_RGB32);
+        photo.fill(Qt::red);
+        QVERIFY(photo.save(dir.filePath("a.png")));
+        FolioWindowFixture f(dir.path(), dir.path(), "grid", QSize(1280, 800), 1);
+        QVERIFY(f.ready);
+        QTRY_VERIFY(showsThumbnail(f.pane));
+
+        // Files in another process, or the file chooser, saves a choice
+        // while this window stays open.
+        QSettings settings;
+        settings.setValue("fileThumbnails", false);
+        settings.sync();
+        QTRY_VERIFY(!showsThumbnail(f.pane));
+        settings.setValue("fileThumbnails", true);
+        settings.sync();
+        QTRY_VERIFY(showsThumbnail(f.pane));
+    }
+
+    void generalChoicesReachAProcessStartedLater()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto &general = GeneralSettings::instance();
+        const auto restore = qScopeGuard([&general] {
+            general.setStartFolder({});
+            general.setNewWindowView("last");
+            general.setFileThumbnails(true);
+        });
+        general.reload();
+        QVERIFY(general.setStartFolder(dir.path()).isEmpty());
+        QVERIFY(general.setNewWindowView("grid").isEmpty());
+        QVERIFY(general.setFileThumbnails(false).isEmpty());
+
+        // A Files process or file chooser started later parses folio.conf
+        // from disk instead of sharing this process's cache. Rewrite the same
+        // bytes with a later time so this process parses them too.
+        const QString conf = QSettings().fileName();
+        const QByteArray saved = contents(conf);
+        QVERIFY(!saved.isEmpty());
+        QSaveFile rewrite(conf);
+        QVERIFY(rewrite.open(QIODevice::WriteOnly));
+        rewrite.write(saved);
+        QVERIFY(rewrite.commit());
+        QFile file(conf);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(QDateTime::currentDateTimeUtc().addSecs(5), QFileDevice::FileModificationTime));
+        file.close();
+
+        QString selected;
+        QVERIFY2(Windows::startPath({}, &selected) == dir.path(), saved.constData());
+        general.reload();
+        QCOMPARE(general.startFolder(), dir.path());
+        QCOMPARE(general.newWindowView(), QString("grid"));
+        QVERIFY(!general.fileThumbnails());
     }
 
     void settingsGeneralUsesTheActivePane()

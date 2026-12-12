@@ -68,8 +68,10 @@ ApplicationWindow {
             activePane.focusView()
         }
     }
-    // Columns on a first launch; after that, whichever view was used last.
+    // Current view in this window, independent of the default for new ones.
     property string viewMode: "columns"
+    property bool rememberView: false
+    onViewModeChanged: if (rememberView) viewSettings.viewMode = viewMode
     property real zoom: 1
 
     // The pane keys, the sidebar and the details go to.
@@ -130,6 +132,8 @@ ApplicationWindow {
         if (activePane.editingPath)
             activePane.focusView()
         settingsReturnFocus = win.activeFocusItem
+        // Show choices saved by another Files process or the file chooser.
+        GeneralSettings.reload()
         settings.active = true
     }
     function dismissPrivacyMessage() { privacyStatus.message = "" }
@@ -139,10 +143,17 @@ ApplicationWindow {
     onActiveChanged: if (active && activePane) activePane.paneBackend.keepWorkingDirectory()
     onActivePaneChanged: if (active && activePane) activePane.paneBackend.keepWorkingDirectory()
 
-    // Remembers the view between launches (~/.config/folio/folio.conf).
+    // Keep the existing last-used key for Files and Open/Save. Opening a
+    // window with a fixed default isn't a manual change to that last view.
     Settings {
-        property alias viewMode: win.viewMode
+        id: viewSettings
+        property string viewMode: "columns"
         property alias zoom: win.zoom
+    }
+    Component.onCompleted: {
+        const choice = chooser ? "last" : GeneralSettings.newWindowView
+        viewMode = choice === "last" ? viewSettings.viewMode : choice
+        rememberView = true
     }
 
     // Ctrl+Alt+N: a second pane on the right, starting where the active

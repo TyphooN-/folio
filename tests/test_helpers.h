@@ -33,6 +33,7 @@
 #include "dragpicture.h"
 #include "fileops.h"
 #include "foldermodel.h"
+#include "generalsettings.h"
 #include "helddrag.h"
 #include "inputmode.h"
 #include "kineticscroll.h"
@@ -703,6 +704,7 @@ protected slots:
         qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
         qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
         qmlRegisterType<HeldDrag>("Folio", 1, 0, "HeldDrag");
+        GeneralSettings::registerQml();
         InputMode::registerQml();
         Privacy::registerQmlType();
         // Isolate config and state before any test can construct the privacy

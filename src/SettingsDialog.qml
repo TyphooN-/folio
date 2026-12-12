@@ -18,7 +18,18 @@ FolioDialog {
     signal clearRecentsRequested()
     property string section: "general"
     property string errorMessage: ""
+    readonly property var viewChoices: [
+        { value: "last", label: qsTr("Last used") },
+        { value: "columns", label: qsTr("Columns") },
+        { value: "list", label: qsTr("List") },
+        { value: "grid", label: qsTr("Grid") }
+    ]
     function takeFocus() { generalTab.forceActiveFocus(Qt.OtherFocusReason) }
+    function saveStartFolder(path) {
+        sheet.errorMessage = GeneralSettings.setStartFolder(path)
+        if (!sheet.errorMessage)
+            startFolderField.text = GeneralSettings.startFolder
+    }
     function restoreClearFocus() {
         if (clearRecentsButton.enabled)
             clearRecentsButton.forceActiveFocus(Qt.OtherFocusReason)
@@ -41,6 +52,11 @@ FolioDialog {
         Layout.minimumWidth: 0
         wrapMode: Text.Wrap
         color: theme.secondaryForeground
+    }
+
+    component GeneralLabel: Note {
+        color: theme.foreground
+        font.weight: Font.DemiBold
     }
 
     component SectionButton: PlainButton {
@@ -139,6 +155,80 @@ FolioDialog {
         Layout.fillWidth: true
         visible: sheet.section === "general"
         spacing: 7
+        GeneralLabel { text: qsTr("New Files windows") }
+        Note { text: qsTr("Start in") }
+        PlainField {
+            id: startFolderField
+            objectName: "startFolder"
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Accessible.name: qsTr("Start in")
+            placeholderText: qsTr("Home")
+            Component.onCompleted: text = GeneralSettings.startFolder
+            onAccepted: sheet.saveStartFolder(text)
+            Connections {
+                target: GeneralSettings
+                function onStartFolderChanged() { startFolderField.text = GeneralSettings.startFolder }
+            }
+        }
+        Flow {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            spacing: 7
+            PlainButton {
+                width: Math.min(implicitWidth, parent.width)
+                text: qsTr("Set folder")
+                onClicked: sheet.saveStartFolder(startFolderField.text)
+            }
+            PlainButton {
+                width: Math.min(implicitWidth, parent.width)
+                objectName: "useCurrentStartFolder"
+                text: qsTr("Use current folder")
+                enabled: !!sheet.targetPane && sheet.targetPane.paneBackend.path.startsWith("/")
+                onClicked: sheet.saveStartFolder(sheet.targetPane.paneBackend.path)
+            }
+            PlainButton {
+                width: Math.min(implicitWidth, parent.width)
+                objectName: "resetStartFolder"
+                text: qsTr("Use Home")
+                onClicked: sheet.saveStartFolder("")
+            }
+        }
+        Note { text: qsTr("Applies when Files is launched without a path. If the folder is unavailable, Files opens Home."); size: 12 }
+        Note { text: qsTr("New window view") }
+        PlainButton {
+            id: newWindowViewButton
+            objectName: "newWindowView"
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            readonly property string choiceLabel: sheet.viewChoices.find(choice => choice.value === GeneralSettings.newWindowView).label
+            text: choiceLabel + "  ▾"
+            Accessible.name: qsTr("New window view: %1").arg(choiceLabel)
+            onClicked: viewMenu.popup(newWindowViewButton, 0, newWindowViewButton.height + 4)
+            FolioMenu {
+                id: viewMenu
+                objectName: "newWindowViewMenu"
+                onClosed: newWindowViewButton.forceActiveFocus(Qt.OtherFocusReason)
+                Repeater {
+                    model: sheet.viewChoices
+                    FolioMenuItem {
+                        required property var modelData
+                        text: modelData.label
+                        checked: GeneralSettings.newWindowView === modelData.value
+                        onTriggered: sheet.errorMessage = GeneralSettings.setNewWindowView(modelData.value)
+                    }
+                }
+            }
+        }
+
+        GeneralLabel { text: qsTr("Display") }
+        SettingToggle {
+            objectName: "fileThumbnails"
+            text: qsTr("File thumbnails")
+            explanation: qsTr("Show thumbnails instead of icons while browsing. Space still opens a preview when thumbnails are off.")
+            checked: GeneralSettings.fileThumbnails
+            onChangeRequested: value => sheet.errorMessage = GeneralSettings.setFileThumbnails(value)
+        }
         SettingToggle {
             objectName: "showHiddenFiles"
             text: qsTr("Show hidden files")
