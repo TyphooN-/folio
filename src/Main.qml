@@ -150,10 +150,19 @@ ApplicationWindow {
         property string viewMode: "columns"
         property alias zoom: win.zoom
     }
-    Component.onCompleted: {
+    function applyInitialView() {
         const choice = chooser ? "last" : GeneralSettings.newWindowView
+        rememberView = false
         viewMode = choice === "last" ? viewSettings.viewMode : choice
         rememberView = true
+    }
+    Component.onCompleted: applyInitialView()
+    // Use the cached choice immediately. Only a still-hidden Files window
+    // can pick up a refreshed default; never switch an active pane or chooser.
+    Connections {
+        target: GeneralSettings
+        enabled: !win.settled && !chooser
+        function onNewWindowViewChanged() { win.applyInitialView() }
     }
 
     // Ctrl+Alt+N: a second pane on the right, starting where the active

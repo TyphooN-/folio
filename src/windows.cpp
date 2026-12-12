@@ -90,8 +90,8 @@ Windows::Pane Windows::makePane(QQmlComponent &component, QQmlContext *parent, Q
 }
 
 Backend *Windows::open(const QString &folder, const QString &select, QObject *chooser, const QString &parentWindow) {
-    // Another Files process or the file chooser may have saved General
-    // choices since this process started; read them before QML does.
+    // Start a refresh before building the window, but don't hold up a
+    // chooser request if the preferences directory is unavailable.
     GeneralSettings::instance().reload();
     Pane main = makePane(m_component, m_engine->rootContext(), chooser);
     auto *window = qobject_cast<QQuickWindow *>(main.item);

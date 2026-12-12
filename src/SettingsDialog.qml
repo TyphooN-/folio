@@ -27,8 +27,10 @@ FolioDialog {
     function takeFocus() { generalTab.forceActiveFocus(Qt.OtherFocusReason) }
     function saveStartFolder(path) {
         sheet.errorMessage = GeneralSettings.setStartFolder(path)
-        if (!sheet.errorMessage)
+        if (!sheet.errorMessage) {
+            startFolderField.edited = false
             startFolderField.text = GeneralSettings.startFolder
+        }
     }
     function restoreClearFocus() {
         if (clearRecentsButton.enabled)
@@ -164,10 +166,13 @@ FolioDialog {
             Layout.minimumWidth: 0
             Accessible.name: qsTr("Start in")
             placeholderText: qsTr("Home")
+            property bool edited: false
             Component.onCompleted: text = GeneralSettings.startFolder
+            onTextEdited: edited = true
             onAccepted: sheet.saveStartFolder(text)
             Connections {
                 target: GeneralSettings
+                enabled: !startFolderField.edited
                 function onStartFolderChanged() { startFolderField.text = GeneralSettings.startFolder }
             }
         }

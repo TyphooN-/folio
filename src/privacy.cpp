@@ -833,6 +833,9 @@ void Privacy::applyOptions(OptionsRead read, bool periodic) {
         }, Qt::QueuedConnection);
     }
     if (options) {
+        // A successful read after a local save supersedes the deadline of
+        // any older refresh still blocked on the worker.
+        m_optionsDeadline.stop();
         if (!wasAvailable || !m_optionsRetry.isActive())
             m_optionsRetry.start(optionsCheckInterval);
     } else {

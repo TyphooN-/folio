@@ -14,6 +14,7 @@ class GeneralSettings : public QObject {
     Q_PROPERTY(bool fileThumbnails READ fileThumbnails NOTIFY fileThumbnailsChanged)
 
 public:
+    ~GeneralSettings() override;
     static GeneralSettings &instance();
     static void registerQml();
     static QString startupFolder();
@@ -21,9 +22,8 @@ public:
     QString startFolder() const { return m_startFolder; }
     QString newWindowView() const { return m_newWindowView; }
     bool fileThumbnails() const { return m_fileThumbnails; }
-    // Files and the file chooser run as separate processes. Each follows
-    // changes to the saved choices, and rereads them before it opens a
-    // window or Settings rather than waiting for the watch.
+    // Files and the chooser share saved choices across processes. Request a
+    // refresh when opening a window or Settings, without waiting for I/O.
     Q_INVOKABLE void reload();
     Q_INVOKABLE QString setStartFolder(const QString &path);
     Q_INVOKABLE QString setNewWindowView(const QString &view);
@@ -36,9 +36,12 @@ signals:
 
 private:
     explicit GeneralSettings(QObject *parent);
+    bool savePreference(const QString &key, const QVariant &value);
     QString m_startFolder;
     QString m_newWindowView = QStringLiteral("last");
     bool m_fileThumbnails = true;
-    QFileSystemWatcher m_watcher;
+    QFileSystemWatcher *const m_watcher;
     QTimer m_debounce;
+    bool m_refreshing = false;
+    bool m_reloadPending = false;
 };

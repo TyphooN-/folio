@@ -60,6 +60,14 @@ extern "C" int __wrap_open(const char *path, int flags, ...)
     return fd;
 }
 
+struct GeneralFolderProbe {
+    QString path;
+};
+
+static QDataStream &operator<<(QDataStream &stream, const GeneralFolderProbe &probe) { return stream << probe.path; }
+static QDataStream &operator>>(QDataStream &stream, GeneralFolderProbe &probe) { return stream >> probe.path; }
+Q_DECLARE_METATYPE(GeneralFolderProbe)
+
 struct SortPathProbe {
     QString path;
 };
@@ -651,6 +659,23 @@ private slots:
     {
         QFETCH(bool, periodic);
         QFETCH(bool, waitForPause);
+        // The test instance and the suite singleton publish to the same
+        // process-wide gates. A sibling test creating a temporary directory
+        // can wake the singleton's ancestor watch during the deadline check.
+        auto &suite = Privacy::instance();
+        const auto muteSuiteWatch = [watcher = suite.m_watcher](bool mute) {
+            return QMetaObject::invokeMethod(watcher, [watcher, mute] { watcher->blockSignals(mute); },
+                                             Qt::BlockingQueuedConnection);
+        };
+        QVERIFY(muteSuiteWatch(true));
+        const auto resumeSuite = qScopeGuard([&] {
+            muteSuiteWatch(false);
+            suite.refreshOptions();
+        });
+        QCoreApplication::sendPostedEvents(&suite, QEvent::MetaCall);
+        QTRY_VERIFY(!suite.m_refreshingOptions);
+        suite.m_optionsRetry.stop();
+
         QTemporaryDir profile;
         QVERIFY(profile.isValid());
         const QString config = profile.filePath("config"), prefs = config + "/folio/privacy.json";
@@ -727,9 +752,15 @@ private slots:
         // The stalled poll holds the old value. It must not undo a save made
         // while local I/O is available, even briefly, when it finally returns.
         QSignalSpy refused(&privacy, &Privacy::failed);
+        QVERIFY(privacy.m_optionsDeadline.isActive());
         privacy.setShowRecents(false);
         QVERIFY(refused.isEmpty() && !privacy.showRecents());
+        // The save read back the current policy. The old read's deadline
+        // must not turn off recording or the thumbnail cache underneath it.
+        QTest::qWait(privacy.m_optionsDeadline.interval() + 100);
         QVERIFY(!delay->returned.load());
+        QVERIFY(privacy.recordRecents() && privacy.reuseThumbnails() && privacy.saveThumbnails());
+        QVERIFY(privacy.rememberPluginItems());
         connect(&privacy, &Privacy::changed, &privacy, [&] { restoredOldValue |= privacy.showRecents(); });
         write(prefs, R"({"showRecents":false,"rememberPluginItems":false})");
         delay->release.release();
@@ -1458,6 +1489,96 @@ private slots:
         QCOMPARE(contents(optionsFile()), before);
     }
 
+    void slowGeneralRefreshKeepsEventLoopResponsive_data()
+    {
+        QTest::addColumn<bool>("automatic");
+        QTest::newRow("settings") << false;
+        QTest::newRow("file-watch") << true;
+    }
+
+    void slowGeneralRefreshKeepsEventLoopResponsive()
+    {
+        QFETCH(bool, automatic);
+        // Delay conversion after QSettings has handed out the old value, so
+        // another save can finish while the reader still has that snapshot.
+        static std::shared_ptr<DelayedPreferencesOpen> pending;
+        static const bool registered = QMetaType::registerConverter<GeneralFolderProbe, QString>([](const GeneralFolderProbe &p) {
+            const auto delay = std::atomic_load(&pending);
+            if (delay && !delay->entered.exchange(true)) {
+                delay->release.tryAcquire(1, 3000);
+                delay->returned = true;
+            }
+            return p.path;
+        });
+        QVERIFY(registered);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 0);
+        QVERIFY(f.ready);
+        auto &general = GeneralSettings::instance();
+        QSettings settings;
+        settings.setValue("startFolder", dir.path());
+        settings.setValue("newWindowView", QString("last"));
+        settings.sync();
+        general.reload();
+        QTRY_COMPARE(general.startFolder(), dir.path());
+        QTRY_COMPARE(general.newWindowView(), QString("last"));
+
+        const auto delay = std::make_shared<DelayedPreferencesOpen>();
+        std::atomic_store(&pending, delay);
+        const auto unblock = qScopeGuard([delay] {
+            std::atomic_store(&pending, std::shared_ptr<DelayedPreferencesOpen>{});
+            delay->release.release();
+        });
+        settings.setValue("startFolder", QVariant::fromValue(GeneralFolderProbe{dir.filePath("old")}));
+        settings.sync();
+        QCOMPARE(settings.status(), QSettings::NoError);
+        if (!automatic)
+            QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(delay->entered.load());
+        if (!automatic)
+            QTRY_VERIFY(settingsDialog(f.window));
+        bool tick = false;
+        QObject context;
+        QTimer::singleShot(0, &context, [&tick] { tick = true; });
+        QTRY_VERIFY(tick);
+        QVERIFY2(!delay->returned.load(), "The UI stopped processing events until the General read finished");
+
+        QVERIFY(general.setStartFolder({}).isEmpty());
+        QSignalSpy changes(&general, &GeneralSettings::startFolderChanged);
+        settings.setValue("newWindowView", QString("grid"));
+        settings.sync();
+        general.reload();
+        general.reload();
+        delay->release.release();
+        QTRY_COMPARE(general.newWindowView(), QString("grid"));
+        QVERIFY(delay->returned.load());
+        QVERIFY(general.startFolder().isEmpty());
+        QCOMPARE(changes.size(), 0);
+    }
+
+    void generalRefreshLeavesAnUnsubmittedFolderAlone()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 0);
+        QVERIFY(f.ready);
+        QTest::keyClick(f.window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsDialog(f.window));
+        auto *field = settingsDialog(f.window)->findChild<QQuickItem *>("startFolder");
+        QVERIFY(tabToSetting(f.window, field));
+        QTest::keyClick(f.window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(f.window, Qt::Key_X);
+        QCOMPARE(field->property("text").toString(), QString("x"));
+        QSettings settings;
+        settings.setValue("startFolder", dir.path());
+        settings.sync();
+        auto &general = GeneralSettings::instance();
+        general.reload();
+        QTRY_COMPARE(general.startFolder(), dir.path());
+        QCOMPARE(field->property("text").toString(), QString("x"));
+    }
+
     void newWindowsAndSettingsPickUpSavedGeneralChoices()
     {
         QTemporaryDir dir;
@@ -1475,7 +1596,7 @@ private slots:
             if (!before.contains(window))
                 newWindow = qobject_cast<QQuickWindow *>(window);
         QVERIFY(newWindow);
-        QCOMPARE(newWindow->property("viewMode").toString(), QString("grid"));
+        QTRY_COMPARE(newWindow->property("viewMode").toString(), QString("grid"));
         QCOMPARE(f.pane->property("viewMode").toString(), QString("list"));
         newWindow->close();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
@@ -1491,8 +1612,8 @@ private slots:
         auto *folder = dialog->findChild<QQuickItem *>("startFolder");
         auto *thumbnails = dialog->findChild<QQuickItem *>("fileThumbnails");
         QVERIFY(folder && thumbnails);
-        QCOMPARE(folder->property("text").toString(), dir.path());
-        QVERIFY(!thumbnails->property("checked").toBool());
+        QTRY_COMPARE(folder->property("text").toString(), dir.path());
+        QTRY_VERIFY(!thumbnails->property("checked").toBool());
     }
 
     void openWindowsFollowGeneralChoicesSavedElsewhere()
@@ -1517,6 +1638,37 @@ private slots:
         QTRY_VERIFY(showsThumbnail(f.pane));
     }
 
+    void generalSavesMatchingTheCacheOverrideAPendingRefresh()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto &general = GeneralSettings::instance();
+        QVERIFY(general.setStartFolder({}).isEmpty());
+        QVERIFY(general.setNewWindowView("last").isEmpty());
+        QVERIFY(general.setFileThumbnails(true).isEmpty());
+
+        // A peer changed all three choices. Reaffirm the displayed values
+        // before the event loop can deliver the new snapshot.
+        QSettings settings;
+        settings.setValue("startFolder", dir.path());
+        settings.setValue("newWindowView", QString("grid"));
+        settings.setValue("fileThumbnails", false);
+        settings.sync();
+        QCOMPARE(settings.status(), QSettings::NoError);
+        general.reload();
+        QSignalSpy folders(&general, &GeneralSettings::startFolderChanged);
+        QSignalSpy views(&general, &GeneralSettings::newWindowViewChanged);
+        QSignalSpy thumbnails(&general, &GeneralSettings::fileThumbnailsChanged);
+        QVERIFY(general.setStartFolder({}).isEmpty());
+        QVERIFY(general.setNewWindowView("last").isEmpty());
+        QVERIFY(general.setFileThumbnails(true).isEmpty());
+        settings.sync();
+        QVERIFY(settings.value("startFolder").toString().isEmpty());
+        QCOMPARE(settings.value("newWindowView").toString(), QString("last"));
+        QVERIFY(settings.value("fileThumbnails").toBool());
+        QVERIFY(folders.isEmpty() && views.isEmpty() && thumbnails.isEmpty());
+    }
+
     void generalChoicesReachAProcessStartedLater()
     {
         QTemporaryDir dir;
@@ -1527,20 +1679,23 @@ private slots:
             general.setNewWindowView("last");
             general.setFileThumbnails(true);
         });
-        general.reload();
         QVERIFY(general.setStartFolder(dir.path()).isEmpty());
         QVERIFY(general.setNewWindowView("grid").isEmpty());
         QVERIFY(general.setFileThumbnails(false).isEmpty());
 
-        // A Files process or file chooser started later parses folio.conf
-        // from disk instead of sharing this process's cache. Rewrite the same
-        // bytes with a later time so this process parses them too.
+        // Reset the cached choices before restoring the file. Otherwise the
+        // assertions could pass before the asynchronous reload even starts.
         const QString conf = QSettings().fileName();
         const QByteArray saved = contents(conf);
         QVERIFY(!saved.isEmpty());
+        QVERIFY(general.setStartFolder({}).isEmpty());
+        QVERIFY(general.setNewWindowView("last").isEmpty());
+        QVERIFY(general.setFileThumbnails(true).isEmpty());
+
+        // Force QSettings to parse the saved bytes as a new process would.
         QSaveFile rewrite(conf);
         QVERIFY(rewrite.open(QIODevice::WriteOnly));
-        rewrite.write(saved);
+        QCOMPARE(rewrite.write(saved), saved.size());
         QVERIFY(rewrite.commit());
         QFile file(conf);
         QVERIFY(file.open(QIODevice::ReadWrite));
@@ -1550,9 +1705,9 @@ private slots:
         QString selected;
         QVERIFY2(Windows::startPath({}, &selected) == dir.path(), saved.constData());
         general.reload();
-        QCOMPARE(general.startFolder(), dir.path());
-        QCOMPARE(general.newWindowView(), QString("grid"));
-        QVERIFY(!general.fileThumbnails());
+        QTRY_COMPARE(general.startFolder(), dir.path());
+        QTRY_COMPARE(general.newWindowView(), QString("grid"));
+        QTRY_VERIFY(!general.fileThumbnails());
     }
 
     void settingsGeneralUsesTheActivePane()
