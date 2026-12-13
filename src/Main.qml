@@ -71,7 +71,11 @@ ApplicationWindow {
     // Current view in this window, independent of the default for new ones.
     property string viewMode: "columns"
     property bool rememberView: false
-    onViewModeChanged: if (rememberView) viewSettings.viewMode = viewMode
+    property bool initialViewPending: !chooser
+    onViewModeChanged: if (rememberView) {
+        initialViewPending = false
+        viewSettings.viewMode = viewMode
+    }
     property real zoom: 1
 
     // The pane keys, the sidebar and the details go to.
@@ -157,12 +161,17 @@ ApplicationWindow {
         rememberView = true
     }
     Component.onCompleted: applyInitialView()
-    // Use the cached choice immediately. Only a still-hidden Files window
-    // can pick up a refreshed default; never switch an active pane or chooser.
+    // Show the cached view immediately. Window sizing can finish before
+    // the opening read, but later preference changes must not switch views.
     Connections {
         target: GeneralSettings
-        enabled: !win.settled && !chooser
-        function onNewWindowViewChanged() { win.applyInitialView() }
+        enabled: win.initialViewPending
+        function onReloadFinished(success) {
+            win.initialViewPending = false
+            if (success)
+                win.applyInitialView()
+        }
+        function onNewWindowViewSaved() { win.initialViewPending = false }
     }
 
     // Ctrl+Alt+N: a second pane on the right, starting where the active
@@ -322,6 +331,7 @@ ApplicationWindow {
 
             FolderPane {
                 id: leftPane
+                onViewChosen: win.initialViewPending = false
                 barLeft: sidebar.width + 1
                 Layout.fillWidth: true
                 Layout.fillHeight: true

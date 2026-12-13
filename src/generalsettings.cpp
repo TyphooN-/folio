@@ -88,8 +88,10 @@ void GeneralSettings::reload() {
             reload();
             return;
         }
-        if (!work->future().resultCount())
+        if (!work->future().resultCount()) {
+            emit reloadFinished(false);
             return;
+        }
         const auto choices = work->result();
         if (m_startFolder != choices.startFolder) {
             m_startFolder = choices.startFolder;
@@ -103,6 +105,9 @@ void GeneralSettings::reload() {
             m_fileThumbnails = choices.thumbnails;
             emit fileThumbnailsChanged();
         }
+        // A window waiting for its initial view also needs to know when
+        // the read matched the cache. Superseded reads finish above instead.
+        emit reloadFinished(true);
     });
     QPromise<Choices> promise;
     promise.start();
@@ -168,6 +173,8 @@ QString GeneralSettings::setNewWindowView(const QString &view) {
         m_newWindowView = choice;
         emit newWindowViewChanged();
     }
+    // A choice saved here is for future windows, not ones already opening.
+    emit newWindowViewSaved();
     return {};
 }
 

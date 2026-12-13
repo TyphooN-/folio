@@ -234,6 +234,37 @@ printf '%s\n' '{"items":[{"id":"one","name":"One"},{"id":"two","name":"Two"}]}'
         QVERIFY(privacy.m_optionsAvailable);
     }
 
+    static QQuickWindow *newQuickWindow(const QWindowList &before)
+    {
+        for (auto *window : QGuiApplication::topLevelWindows())
+            if (!before.contains(window))
+                if (auto *quick = qobject_cast<QQuickWindow *>(window))
+                    return quick;
+        return nullptr;
+    }
+
+    static auto holdGeneralRead(const std::shared_ptr<DelayedPreferencesOpen> &delay)
+    {
+        // Pause conversion after QSettings hands out the value, not while it
+        // holds its lock. The UI can still open windows and save preferences.
+        static std::shared_ptr<DelayedPreferencesOpen> pending;
+        static const bool registered = QMetaType::registerConverter<GeneralFolderProbe, QString>([](const GeneralFolderProbe &p) {
+            const auto delay = std::atomic_load(&pending);
+            if (delay && !delay->entered.exchange(true)) {
+                delay->release.tryAcquire(1, 3000);
+                delay->returned = true;
+            }
+            return p.path;
+        });
+        if (!registered)
+            QTest::qFail("Could not register the delayed General setting", __FILE__, __LINE__);
+        std::atomic_store(&pending, delay);
+        return qScopeGuard([delay] {
+            std::atomic_store(&pending, std::shared_ptr<DelayedPreferencesOpen>{});
+            delay->release.release();
+        });
+    }
+
     static QQuickItem *settingsDialog(QQuickWindow *window)
     {
         return window ? window->findChild<QQuickItem *>("settingsDialog") : nullptr;
@@ -762,10 +793,20 @@ private slots:
         QVERIFY(privacy.recordRecents() && privacy.reuseThumbnails() && privacy.saveThumbnails());
         QVERIFY(privacy.rememberPluginItems());
         connect(&privacy, &Privacy::changed, &privacy, [&] { restoredOldValue |= privacy.showRecents(); });
-        write(prefs, R"({"showRecents":false,"rememberPluginItems":false})");
+        // The next scheduled check still needs a deadline, even if the old
+        // reader holds the worker and cannot deliver the peer's change.
+        QSignalSpy checks(&privacy.m_optionsRetry, &QTimer::timeout);
+        write(prefs, R"({"showRecents":false,"rememberPluginItems":false,"saveThumbnails":false})");
+        QTRY_VERIFY_WITH_TIMEOUT(!checks.isEmpty(), 1700);
+        QTRY_VERIFY2_WITH_TIMEOUT(optionalWorkOff(privacy),
+                                 "The next check must pause optional work while the old read is still blocked", 1700);
+        QVERIFY(!delay->returned.load());
+        const auto paused = Privacy::thumbnailCacheRevision();
+        QVERIFY(!Privacy::canReuseThumbnails(paused) && !Privacy::canSaveThumbnails(paused));
         delay->release.release();
-        QTRY_VERIFY_WITH_TIMEOUT(!privacy.rememberPluginItems(), 3500);
+        QTRY_VERIFY_WITH_TIMEOUT(privacy.recordRecents() && privacy.reuseThumbnails(), 3500);
         QVERIFY(delay->returned.load());
+        QVERIFY(!privacy.rememberPluginItems() && !privacy.saveThumbnails());
         QVERIFY(!restoredOldValue && !privacy.showRecents());
     }
 
@@ -1414,18 +1455,11 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_Escape);
         QTRY_VERIFY(!settingsDialog(f.window));
 
-        const auto newWindow = [](const QWindowList &before) -> QQuickWindow * {
-            for (auto *window : QGuiApplication::topLevelWindows())
-                if (!before.contains(window))
-                    if (auto *quick = qobject_cast<QQuickWindow *>(window))
-                        return quick;
-            return nullptr;
-        };
         const auto beforeFiles = QGuiApplication::topLevelWindows();
         QTest::keyClick(f.window, Qt::Key_N, Qt::ControlModifier);
         QTRY_VERIFY(f.windows->latest() != f.backend);
         QCOMPARE(f.windows->latest()->path(), dir.path());
-        auto *files = newWindow(beforeFiles);
+        auto *files = newQuickWindow(beforeFiles);
         QVERIFY(files);
         QCOMPARE(files->property("viewMode").toString(), QString("grid"));
         QCOMPARE(files->property("activePane").value<QQuickItem *>()->property("viewMode").toString(), QString("grid"));
@@ -1440,7 +1474,7 @@ private slots:
         const auto beforeChooser = QGuiApplication::topLevelWindows();
         auto *backend = f.windows->open(request.folder, {}, &chooser);
         QVERIFY(backend);
-        auto *window = newWindow(beforeChooser);
+        auto *window = newQuickWindow(beforeChooser);
         QVERIFY(window);
         QCOMPARE(backend->path(), request.folder);
         QCOMPARE(window->property("viewMode").toString(), QString("list"));
@@ -1499,18 +1533,6 @@ private slots:
     void slowGeneralRefreshKeepsEventLoopResponsive()
     {
         QFETCH(bool, automatic);
-        // Delay conversion after QSettings has handed out the old value, so
-        // another save can finish while the reader still has that snapshot.
-        static std::shared_ptr<DelayedPreferencesOpen> pending;
-        static const bool registered = QMetaType::registerConverter<GeneralFolderProbe, QString>([](const GeneralFolderProbe &p) {
-            const auto delay = std::atomic_load(&pending);
-            if (delay && !delay->entered.exchange(true)) {
-                delay->release.tryAcquire(1, 3000);
-                delay->returned = true;
-            }
-            return p.path;
-        });
-        QVERIFY(registered);
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 0);
@@ -1525,11 +1547,7 @@ private slots:
         QTRY_COMPARE(general.newWindowView(), QString("last"));
 
         const auto delay = std::make_shared<DelayedPreferencesOpen>();
-        std::atomic_store(&pending, delay);
-        const auto unblock = qScopeGuard([delay] {
-            std::atomic_store(&pending, std::shared_ptr<DelayedPreferencesOpen>{});
-            delay->release.release();
-        });
+        const auto unblock = holdGeneralRead(delay);
         settings.setValue("startFolder", QVariant::fromValue(GeneralFolderProbe{dir.filePath("old")}));
         settings.sync();
         QCOMPARE(settings.status(), QSettings::NoError);
@@ -1555,6 +1573,78 @@ private slots:
         QVERIFY(delay->returned.load());
         QVERIFY(general.startFolder().isEmpty());
         QCOMPARE(changes.size(), 0);
+    }
+
+    void lateNewWindowView_data()
+    {
+        QTest::addColumn<QString>("saved");
+        QTest::addColumn<Qt::Key>("key");
+        QTest::addColumn<bool>("local");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("fixed") << QString("grid") << Qt::Key_unknown << false << QString("grid");
+        QTest::newRow("changed") << QString("grid") << Qt::Key_1 << false << QString("columns");
+        QTest::newRow("reselected") << QString("grid") << Qt::Key_2 << false << QString("list");
+        QTest::newRow("unchanged") << QString("last") << Qt::Key_unknown << false << QString("list");
+        QTest::newRow("saved-locally") << QString("grid") << Qt::Key_unknown << true << QString("list");
+    }
+
+    void lateNewWindowView()
+    {
+        QFETCH(QString, saved);
+        QFETCH(Qt::Key, key);
+        QFETCH(bool, local);
+        QFETCH(QString, expected);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto &general = GeneralSettings::instance();
+        QVERIFY(general.setNewWindowView("last").isEmpty());
+        QSettings settings;
+        settings.setValue("viewMode", QString("list"));
+        settings.setValue("startFolder", dir.filePath("before"));
+        settings.sync();
+        FolioWindowFixture f(dir.path(), dir.path(), "list", QSize(875, 600), 0);
+        QVERIFY(f.ready);
+        QTRY_COMPARE(general.startFolder(), dir.filePath("before"));
+
+        const auto delay = std::make_shared<DelayedPreferencesOpen>();
+        const auto unblock = holdGeneralRead(delay);
+        settings.setValue("startFolder", QVariant::fromValue(GeneralFolderProbe{dir.path()}));
+        if (!local)
+            settings.setValue("newWindowView", saved);
+        settings.sync();
+        QCOMPARE(settings.status(), QSettings::NoError);
+        const auto before = QGuiApplication::topLevelWindows();
+        QVERIFY(f.windows->open(dir.path()));
+        auto *window = newQuickWindow(before);
+        QVERIFY(window);
+        QTRY_VERIFY(delay->entered.load());
+        QTRY_VERIFY(window->property("settled").toBool());
+        auto *pane = window->property("activePane").value<QQuickItem *>();
+        QVERIFY(pane);
+        QCOMPARE(pane->property("viewMode").toString(), QString("list"));
+        if (local)
+            QVERIFY(general.setNewWindowView(saved).isEmpty());
+        if (key != Qt::Key_unknown) {
+            window->requestActivate();
+            QVERIFY(QTest::qWaitForWindowFocused(window));
+            QTest::keyClick(window, key, Qt::ControlModifier);
+            QCOMPARE(pane->property("viewMode").toString(), expected);
+        }
+        QVERIFY(!delay->returned.load());
+        delay->release.release();
+        QTRY_COMPARE(general.startFolder(), dir.path());
+        QCOMPARE(general.newWindowView(), saved);
+        QCOMPARE(window->property("viewMode").toString(), expected);
+        QCOMPARE(pane->property("viewMode").toString(), expected);
+
+        // Even a first read that matched the cache ends the startup choice.
+        settings.setValue("newWindowView", saved == "grid" ? "last" : "grid");
+        settings.sync();
+        general.reload();
+        QTRY_VERIFY(general.newWindowView() != saved);
+        QCOMPARE(window->property("viewMode").toString(), expected);
+        QCOMPARE(pane->property("viewMode").toString(), expected);
+        QCOMPARE(f.pane->property("viewMode").toString(), QString("list"));
     }
 
     void generalRefreshLeavesAnUnsubmittedFolderAlone()
@@ -1591,10 +1681,7 @@ private slots:
 
         const auto before = QGuiApplication::topLevelWindows();
         QVERIFY(f.windows->open(dir.path()));
-        QQuickWindow *newWindow = nullptr;
-        for (auto *window : QGuiApplication::topLevelWindows())
-            if (!before.contains(window))
-                newWindow = qobject_cast<QQuickWindow *>(window);
+        auto *newWindow = newQuickWindow(before);
         QVERIFY(newWindow);
         QTRY_COMPARE(newWindow->property("viewMode").toString(), QString("grid"));
         QCOMPARE(f.pane->property("viewMode").toString(), QString("list"));

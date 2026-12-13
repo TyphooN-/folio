@@ -33,6 +33,8 @@ signals:
     void startFolderChanged();
     void newWindowViewChanged();
     void fileThumbnailsChanged();
+    void reloadFinished(bool success);
+    void newWindowViewSaved();
 
 private:
     explicit GeneralSettings(QObject *parent);

@@ -782,6 +782,10 @@ void Privacy::readOptions() {
 }
 
 void Privacy::refreshOptions(bool periodic) {
+    // A save can cancel the deadline without freeing the reader. Bound the
+    // next check too, but never extend an existing deadline on repeated events.
+    if (m_optionsAvailable && !m_optionsDeadline.isActive())
+        m_optionsDeadline.start();
     if (m_refreshingOptions) {
         m_reloadOptionsAfterRefresh |= !periodic;
         return;
@@ -790,8 +794,6 @@ void Privacy::refreshOptions(bool periodic) {
         m_optionsRetry.setInterval(qMin(2 * m_optionsRetry.interval(), optionsRetryMaximum));
 
     m_refreshingOptions = true;
-    if (m_optionsAvailable)
-        m_optionsDeadline.start();
     const auto generation = m_optionsGeneration;
     auto *work = new QFutureWatcher<OptionsRead>(this);
     connect(work, &QFutureWatcherBase::finished, this, [this, work, generation, periodic] {

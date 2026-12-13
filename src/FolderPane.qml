@@ -50,6 +50,7 @@ FocusScope {
     // the view of the pane it was split from.
     property string viewMode: host ? host.viewMode : "columns"
     onViewModeChanged: if (host && !closable) host.viewMode = viewMode
+    signal viewChosen()
     // How big the grid's tiles are, in steps (Ctrl+= / Ctrl+- / Ctrl+0, or
     // Ctrl+scroll), shared and remembered the same way as the view.
     property real zoom: host ? host.zoom : 1
@@ -59,8 +60,13 @@ FocusScope {
         const at = zoomSteps.indexOf(zoom)
         zoom = zoomSteps[Math.max(0, Math.min(zoomSteps.length - 1, (at < 0 ? 1 : at) + step))]
     }
+    function chooseView(mode) {
+        // A shortcut can explicitly choose the already visible view.
+        viewChosen()
+        viewMode = mode
+    }
     function cycleView() {
-        viewMode = viewMode === "columns" ? "list" : viewMode === "list" ? "grid" : "columns"
+        chooseView(viewMode === "columns" ? "list" : viewMode === "list" ? "grid" : "columns")
     }
 
     // The cursor's item, carried across a switch of view and a re-read of
@@ -268,9 +274,9 @@ FocusScope {
     // Pins the selected folder, or the folder being shown when a file is
     // selected; pressed again, unpins it.
     Shortcut { sequence: "Ctrl+P"; enabled: pane.viewKeys && !pane.inView; onActivated: pane.togglePin(pane.current.isDir ? pane.current.path : backend.path) }
-    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys; onActivated: pane.viewMode = "columns" }
-    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys; onActivated: pane.viewMode = "list" }
-    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys; onActivated: pane.viewMode = "grid" }
+    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys; onActivated: pane.chooseView("columns") }
+    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys; onActivated: pane.chooseView("list") }
+    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys; onActivated: pane.chooseView("grid") }
     Shortcut { sequences: [StandardKey.ZoomIn, "Ctrl+="]; enabled: pane.viewKeys; onActivated: pane.zoomBy(1) }
     Shortcut { sequences: [StandardKey.ZoomOut]; enabled: pane.viewKeys; onActivated: pane.zoomBy(-1) }
     Shortcut { sequence: "Ctrl+0"; enabled: pane.viewKeys; onActivated: pane.zoom = 1 }
