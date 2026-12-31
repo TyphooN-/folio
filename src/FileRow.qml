@@ -49,6 +49,16 @@ Item {
 
     implicitHeight: Math.round(32 * zoom * theme.textScale)
 
+    Accessible.role: Accessible.ListItem
+    Accessible.name: row.name
+    Accessible.description: row.isDir ? qsTr("Folder") : ""
+    Accessible.selectable: true
+    Accessible.selected: row.selected
+    Accessible.onPressAction: {
+        row.tapScenePosition = null
+        row.clicked(Qt.NoModifier)
+    }
+
     readonly property int metaWidth: Math.round(96 * theme.textScale)
     readonly property int leadingInset: row.tree ? 4 + row.depth * (Math.round(row.picture / 2) + 10) : 14
     readonly property int leadingWidth: leadingInset + (row.tree ? Math.round(18 * theme.textScale) + 4 : 0) + row.picture + 12
@@ -126,6 +136,7 @@ Item {
             opacity: row.cut ? 0.4 : 1
             implicitWidth: row.picture
             implicitHeight: row.picture
+            Layout.fillHeight: true
             Image {
                 id: thumb
                 // Laid out at the picture's own shape, centred in the square,
@@ -133,10 +144,12 @@ Item {
                 // square, a picture or a page (a PDF's) shows whole.
                 readonly property bool crop: row.kind === "video"
                 readonly property size natural: implicitWidth > 0 ? Qt.size(implicitWidth, implicitHeight) : Qt.size(1, 1)
-                readonly property real fit: Math.min(parent.width / natural.width, parent.height / natural.height)
-                width: crop ? parent.width : natural.width * fit
-                height: crop ? parent.height : natural.height * fit
-                anchors.centerIn: parent
+                readonly property real fit: Math.min(row.picture / natural.width, row.picture / natural.height)
+                width: crop ? row.picture : natural.width * fit
+                height: crop ? row.picture : natural.height * fit
+                anchors.horizontalCenter: parent.horizontalCenter
+                // Round once in the row so the thumbnail starts on a whole pixel.
+                y: Math.floor((parent.height - height) / 2)
                 layer.enabled: theme.radius > 0 && status === Image.Ready
                 layer.effect: MultiEffect {
                     maskEnabled: true
@@ -162,6 +175,7 @@ Item {
             }
             Glyph {
                 anchors.centerIn: parent
+                anchors.alignWhenCentered: false
                 visible: !thumb.visible
                 name: row.glyph
                 size: Math.round(16 * row.zoom)
@@ -231,10 +245,15 @@ Item {
         if (hover.hovered)
             dragPicture.capture(row)
     }
-    readonly property point tapScenePosition: tap.point.scenePosition
+    // Where the click was, or null for a press from a screen reader, which
+    // has no place and so is never half of a double-click.
+    property var tapScenePosition: null
     TapHandler {
         id: tap
-        onTapped: row.clicked(tap.point.modifiers)
+        onTapped: {
+            row.tapScenePosition = tap.point.scenePosition
+            row.clicked(tap.point.modifiers)
+        }
         onDoubleTapped: if (tap.point.modifiers === Qt.NoModifier) row.activated()
     }
 
